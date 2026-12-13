@@ -12,6 +12,7 @@ env:
   # Pinned so formatting/lint results are identical locally and in CI.
   CLANG_FORMAT_VERSION: "23.1.5"
   CLANG_TIDY_VERSION: "23.1.6"
+  WASI_SDK_VERSION: "35"
 
 jobs:
   lint:
@@ -49,4 +50,21 @@ jobs:
         with:
           name: ledger-${{ matrix.os }}-${{ matrix.cc }}
           path: build/ledger.*
+          if-no-files-found: error
+
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+      - name: Install wasi-sdk
+        run: |
+          curl -sSfL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION}/wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux.tar.gz" \
+            | sudo tar xz -C /opt
+          sudo mv "/opt/wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux" /opt/wasi-sdk
+      - run: make wasm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ledger-wasm32
+          path: build/ledger-wasm32.a
           if-no-files-found: error

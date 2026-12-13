@@ -2,18 +2,22 @@
 
 A SQLite [runtime loadable extension](https://www.sqlite.org/loadext.html) that turns tables into a
 **cryptographically verifiable audit trail**. Every `INSERT`, `UPDATE` and `DELETE` on a tracked
-table is appended to a ledger, and each ledger entry is hash-chained to the one before it.
-Changing, reordering or deleting a past entry breaks the chain, and `ledger_verify()` reports
-where.
+table is appended to a ledger. The ledger is a
+[Merkle Mountain Range](https://datatracker.ietf.org/doc/draft-ietf-scitt-receipts-mmr-profile/)
+(MMR): a list of perfect binary Merkle trees that only ever grows. Proving that an entry is in
+the log takes O(log n) hashes, and so does proving that a newer log only appends to an older one
+(O(log n) per old peak).
 
-> **Status: pre-alpha.** The extension builds and loads; the ledger itself is not implemented yet.
-> The API below is the design target and may change.
+> **Status: pre-alpha.** The extension builds and loads, natively and for WebAssembly, and its
+> SHA-256 passes the NIST test vectors. The ledger itself is not implemented yet. The API below
+> is the design target and may change.
 
 ## Quick start
 
 ```sh
 make            # builds build/ledger.so (Linux) or build/ledger.dylib (macOS)
-make test       # builds the extension and checks that it loads
+make test       # SHA-256 test vectors + loads the extension into SQLite
+make wasm       # builds build/ledger-wasm32.a (needs wasi-sdk, see below)
 ```
 
 ```sql
@@ -24,34 +28,109 @@ SELECT ledger_version();
 ## Planned API
 
 ```sql
--- Start recording changes to a table (installs AFTER INSERT/UPDATE/DELETE triggers).
+-- Start / stop recording changes to a table (installs AFTER INSERT/UPDATE/DELETE triggers).
 SELECT ledger_track('accounts');
+SELECT ledger_untrack('accounts');       -- the existing ledger is kept
 
--- Every change lands in the append-only _ledger table.
-SELECT seq, tbl, op, row_key, old, new, hash FROM _ledger;
+-- Every change lands in the append-only _ledger table; seq is the 0-based leaf index.
+SELECT seq, tbl, op, row_key, old, new, leaf_hash FROM _ledger;
 
--- Recompute the chain from the start; returns NULL if intact, else the first bad seq.
-SELECT ledger_verify();
+-- Number of leaves, and the accumulator (the MMR's peaks), now or at an earlier size.
+SELECT ledger_size();
+SELECT ledger_peaks();
+SELECT ledger_peaks(1000);
 
--- Current chain head. Store it outside the database to detect a full rewrite.
-SELECT ledger_head();
+-- Inclusion proof: entry 42 is in the MMR of 1000 leaves.                   O(log n)
+SELECT ledger_prove(42, 1000);
+SELECT ledger_verify_inclusion(leaf_hash, 42, 1000, proof, peaks);         -- 1 or 0
 
--- Stop recording changes (the existing ledger is kept).
-SELECT ledger_untrack('accounts');
+-- Consistency proof: the 1000-leaf MMR only appends to the 500-leaf one.    O(log n) per old peak
+SELECT ledger_consistency(500, 1000);
+SELECT ledger_verify_consistency(500, 1000, proof, old_peaks, new_peaks);
+
+-- Full audit: rehash every entry and node. Returns NULL if intact, else the first bad seq. O(n)
+SELECT ledger_audit();
 ```
+
+The `ledger_verify_*` functions never read the database. They only take hashes and a proof, so
+an outside verifier can check a proof without access to the database. Peaks and proofs are BLOBs
+of 32-byte hashes joined end to end, peaks from highest to lowest. Encoding them as the draft's
+CBOR/COSE receipts is left for later. The API counts in leaves; the draft's node positions are
+only used internally.
 
 ### How it works (proposed)
 
+The MMR follows
+[draft-bryce-cose-receipts-mmr-profile-02](https://datatracker.ietf.org/doc/html/draft-bryce-cose-receipts-mmr-profile-02),
+which the IETF SCITT working group now carries on as `draft-ietf-scitt-receipts-mmr-profile`.
+
 - **Capture:** triggers, not `sqlite3_preupdate_hook`. The preupdate hook only exists in SQLite
   builds compiled with `SQLITE_ENABLE_PREUPDATE_HOOK`; triggers work in every build.
-- **Entry:** `seq, ts, tbl, op, row_key, old, new, prev_hash, hash`. `old` and `new` are a
-  canonical serialization of the row, so every platform hashes the same bytes.
-- **Chain:** `hash = SHA-256(prev_hash || canonical(entry))`. SQLite allows one writer at a time,
-  and the trigger runs inside the writer's transaction, so entries always land in a single order.
-  A rolled-back change leaves no entry.
-- **Trust model:** the chain detects edits to its history. But anyone who can write to the
-  database file can rebuild the whole chain from scratch. To catch that, record `ledger_head()`
-  somewhere the writer cannot change (another system, a signed checkpoint, a transparency log).
+- **Entry:** `seq, ts, tbl, op, row_key, old, new`. `old` and `new` are a canonical
+  serialization of the row, so every platform hashes the same bytes.
+- **Layout:** nodes are numbered 0, 1, 2, … in postorder, so a parent always comes after its
+  children and a node is never moved or rewritten. Leaf `e` sits at node `2e - popcount(e)`.
+  ```
+       6
+     2   5
+    0 1 3 4 7      MMR with 5 leaves: peaks 6 and 7
+  ```
+- **Hashing (draft §8.2):** `node = SHA-256(pos || left || right)`, where `pos` is the node's index
+  plus 1, as an 8-byte big-endian integer. The draft leaves the leaf format to the application;
+  here `leaf = SHA-256(0x00 || entry)`. The `0x00` prefix means no entry can hash to the same input
+  as an interior node.
+- **Storage:** one insert-only table, `_ledger_mmr(idx INTEGER PRIMARY KEY, hash BLOB)`. Adding a
+  leaf inserts the leaf and any parents it completes: at most log n rows, and under 2 on average.
+  Nothing is ever updated.
+- **Proofs:** an inclusion proof is the path from a leaf up to its peak. When later appends merge
+  that peak into a taller one, the old proof becomes the start of the new proof, so stored
+  receipts only need extending. A consistency proof contains, for each old peak, its path to a
+  new peak, plus the new peaks to the right.
+- **Ordering:** SQLite allows one writer at a time, and the triggers run inside the writer's
+  transaction, so leaves always land in a single order. A rolled-back transaction leaves no
+  leaves and no nodes behind.
+
+### Trust model
+
+The commitment is the accumulator, meaning the list of peaks: at most log₂ n + 1 hashes. The
+draft does not combine them into one root hash. A proof only means something against an
+accumulator you already trust. Anyone who can write to the database file can rebuild the whole
+MMR, so record `ledger_peaks()` and `ledger_size()` somewhere the writer cannot change (another
+system, a signed checkpoint, a SCITT transparency service). Later, ask the database for
+`ledger_consistency(old_size, ledger_size())`. If the proof checks out, the log has only been
+appended to since then.
+
+Proofs check the entries you ask about in O(log n). To find tampering in an entry nobody has asked
+about, `ledger_audit()` has to rehash the whole log.
+
+## WebAssembly
+
+SQLite's WebAssembly builds cannot load extensions at run time, so the extension is compiled
+into SQLite instead. `make wasm` compiles the sources with `-DSQLITE_CORE` for `wasm32-wasip1`
+into `build/ledger-wasm32.a`. Link that archive with the SQLite amalgamation and register the
+extension before opening a database:
+
+```c
+sqlite3_auto_extension((void (*)(void))sqlite3_ledger_init);
+```
+
+The sources use only C11 and the standard library, with no threads, file I/O or platform
+calls, so they should also build with Emscripten, though CI does not test that. Set `WASI_SDK` to the wasi-sdk install path (default
+`/opt/wasi-sdk`); CI uses wasi-sdk 35.
+
+## Dependencies
+
+All dependencies are copied into `vendor/`, so there is nothing to install apart from SQLite.
+
+| Library | Version | License | Used for |
+|---------|---------|---------|----------|
+| [amosnier/sha-2](https://github.com/amosnier/sha-2) | commit `565f650` | Unlicense / 0BSD | SHA-256 |
+
+It was picked because it is portable C with no undefined behavior, no allocation and no
+platform-specific code, which keeps WebAssembly builds working. `make test` checks it against
+the NIST FIPS 180-4 test vectors. The native library is built with `-fvisibility=hidden` and
+exports only `sqlite3_ledger_init`, so its SHA-256 functions cannot clash with the application's.
+Vendored files are left out of `make format` and `make lint`.
 
 ## Requirements
 
@@ -62,6 +141,7 @@ SELECT ledger_untrack('accounts');
 | make, pkg-config | any | |
 | clang-format | 23.1.5 | Only for `make format` / `format-check` |
 | clang-tidy | 23.1.6 | Only for `make lint` |
+| [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) | 35 | Only for `make wasm` |
 
 **macOS:** Apple's `/usr/bin/sqlite3` cannot load extensions. Use the SQLite from Homebrew
 (`brew install sqlite`, then
@@ -83,7 +163,8 @@ make format-check CLANG_FORMAT="uvx clang-format@23.1.5"
 | Command | What it does |
 |---------|--------------|
 | `make` | Build the extension with `-std=c11 -Wall -Wextra -Wpedantic -Werror` |
-| `make test` | Build it, then load it into an in-memory database and call into it |
+| `make test` | Run the SHA-256 test vectors, then load the extension into an in-memory database |
+| `make wasm` | Build the wasm32 static archive (`WASI_SDK=/path/to/wasi-sdk`) |
 | `make format` | Reformat sources in place (`.clang-format`) |
 | `make format-check` | Exit non-zero if any file needs reformatting |
 | `make lint` | Run clang-tidy (`.clang-tidy`); warnings are errors |
@@ -98,8 +179,10 @@ The SQLite entry point is `sqlite3_ledger_init`. SQLite derives this name from t
 
 ```
 src/ledger.c         extension source
+vendor/sha-2/        vendored SHA-256 (with its LICENSE.md)
 test/test_load.c     load/smoke test (links against libsqlite3)
-.github/workflows/   CI: lint + build/test on Linux (gcc, clang) and macOS (clang)
+test/test_sha256.c   NIST SHA-256 vectors
+.github/workflows/   CI: lint, build/test on Linux (gcc, clang) and macOS (clang), wasm32 build
 ```
 
 ## License
