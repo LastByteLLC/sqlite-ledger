@@ -139,6 +139,17 @@ export async function createBackend(initSqlJs, wasmDir = 'vendor/') {
         problems = [{ check: 'check', seq: null, detail: err.message }];
       }
     }
+    // ledger_check names a table row that differs from the log, not an entry. Point each
+    // such problem at the last entry about that row, so the page can mark the leaf and the row.
+    const badRows = {};
+    for (const p of problems) {
+      const m = p.check === 'table' && p.seq == null && /^(.+), key \((.*)\): /.exec(p.detail);
+      if (!m) continue;
+      const key = `[${m[2]}]`;
+      (badRows[m[1]] ||= []).push(key);
+      const last = list.filter((e) => e.tbl === m[1] && e.key === key).pop();
+      if (last) p.seq = last.seq;
+    }
     const stored = new Map(all(hasLedger() ? 'SELECT idx, hash FROM _ledger_mmr' : 'SELECT 1 WHERE 0').map((r) => [r.idx, toHex(r.hash)]));
     const mmr = buildMmr(list.map((e) => e.entry), stored);
     const peaks = size ? split32(one('SELECT ledger_peaks()')) : [];
@@ -154,7 +165,7 @@ export async function createBackend(initSqlJs, wasmDir = 'vendor/') {
       if (r.status === 'altered') problems.push({ check: 'receipt', seq: r.seq, detail: 'the entry is no longer the one the receipt was issued for' });
       if (r.status === 'history') problems.push({ check: 'receipt', seq: r.seq, detail: 'the entry is unchanged, but history around it was rewritten' });
     }
-    return { ok: problems.length === 0, problems, entries: list, size, peaks, mmr, checkpoints, receipts };
+    return { ok: problems.length === 0, problems, badRows, entries: list, size, peaks, mmr, checkpoints, receipts };
   }
 
   // Someone with write access to the file and plain SQLite (no extension): drop the
@@ -188,6 +199,11 @@ export async function createBackend(initSqlJs, wasmDir = 'vendor/') {
   const attacker = {
     editRow(tbl, rowid, col, value) {
       asAttacker((raw) => raw.run(`UPDATE ${qid(tbl)} SET ${qid(col)} = ? WHERE rowid = ?`, [value, rowid]));
+    },
+    // Any SQL on the file with the logging triggers out of the way.
+    sql(sql, params) {
+      asAttacker((raw) => raw.run(sql, params));
+      return [];
     },
     editEntry(seq, text, rebuild) {
       const [{ entry }] = all('SELECT entry FROM _ledger WHERE seq = ?', [seq]);

@@ -223,7 +223,12 @@ function renderApp() {
     return;
   }
   const { columns, values } = be.rows(state.table);
-  const cols = be.columns(state.table).map((c) => c.name);
+  const info = be.columns(state.table);
+  const cols = info.map((c) => c.name);
+  // Rows ledger_check found to differ from the log, matched by primary key.
+  const pk = info.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => columns.indexOf(c.name));
+  const badKeys = new Set((state.result.badRows[state.table] || []).map((k) => k.replace(/'/g, '"')));
+  const isBad = (row) => pk.length > 0 && badKeys.has(JSON.stringify(pk.map((i) => row[i])));
   const head = `<tr>${cols.map((c) => `<th>${esc(c)}</th>`).join('')}<th></th></tr>`;
   const body = values
     .map((row) => {
@@ -234,7 +239,7 @@ function renderApp() {
           return `<td><input data-rowid="${rowid}" data-col="${esc(c)}" value="${esc(v)}" data-orig="${esc(v)}"></td>`;
         })
         .join('');
-      return `<tr data-rowid="${rowid}">${cells}<td><button class="small danger" data-delrow="${rowid}">Delete</button></td></tr>`;
+      return `<tr data-rowid="${rowid}" class="${isBad(row) ? 'bad' : ''}">${cells}<td><button class="small danger" data-delrow="${rowid}">Delete</button></td></tr>`;
     })
     .join('');
   const foot = `<tr>${cols
@@ -424,7 +429,7 @@ function wire() {
     const filled = inputs.filter((i) => i.value.trim() !== '');
     if (!filled.length) return;
     act(() =>
-      be.run(
+      (state.attacker ? be.attacker.sql : be.run)(
         `INSERT INTO ${qid(state.table)} (${filled.map((i) => qid(i.dataset.new)).join(', ')}) VALUES (${filled
           .map(() => '?')
           .join(', ')})`,
@@ -435,7 +440,7 @@ function wire() {
   grid.addEventListener('click', (ev) => {
     if (ev.target.id === 'addRow') addRow();
     const del = ev.target.dataset.delrow;
-    if (del) act(() => be.run(`DELETE FROM ${qid(state.table)} WHERE rowid = ?`, [Number(del)]));
+    if (del) act(() => (state.attacker ? be.attacker.sql : be.run)(`DELETE FROM ${qid(state.table)} WHERE rowid = ?`, [Number(del)]));
   });
   grid.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' && ev.target.dataset.new) addRow();
@@ -535,7 +540,7 @@ function runSql() {
   const sql = $('#sql').value.trim();
   if (!sql) return;
   try {
-    const res = state.be.run(sql);
+    const res = state.attacker ? state.be.attacker.sql(sql) : state.be.run(sql);
     const last = res[res.length - 1];
     setSqlOut(
       last ? [last.columns.join(' | '), ...last.values.slice(0, 50).map((v) => v.join(' | '))].join('\n') : 'ok',

@@ -68,6 +68,7 @@
   #ledgerTable tbody tr { cursor: pointer; }
   #ledgerTable tr.sel td { background: var(--path-bg); }
   #ledgerTable tr.bad td { background: var(--bad-bg); }
+  #grid tr.bad td, #grid tr.bad input { background: var(--bad-bg); color: var(--bad); }
   .mono { font-family: var(--mono); font-size: 12.5px; }
   .op { display: inline-block; width: 20px; text-align: center; border-radius: 4px; font: 600 12px var(--mono); padding: 1px 0; }
   .op.I { background: var(--ok-bg); color: var(--ok); } .op.U { background: var(--path-bg); color: var(--path); } .op.D { background: var(--bad-bg); color: var(--bad); } .op.T, .op.K, .op.S, .op.R, .op.E, .op.L { background: #eef0f4; color: var(--muted); }
@@ -111,6 +112,9 @@
   <section id="appPanel">
     <h2>Application database</h2>
     <p class="hint">Surgical case logs (synthetic), in SQLite compiled to WebAssembly with the ledger extension built in. Edit a cell, add or delete a case, run SQL, or drop a CSV or JSON file here. Every change to a tracked table is logged by the extension's triggers. In attacker mode, cell edits bypass the ledger.</p>
+    <div class="row attackOnly" style="margin:0 0 10px">
+      <strong style="color:var(--bad)">Attacker mode: edits, adds, deletes and SQL here skip the ledger.</strong>
+    </div>
     <div class="tabs" id="tabs"></div>
     <div id="grid" class="xscroll"></div>
     <div class="row">
