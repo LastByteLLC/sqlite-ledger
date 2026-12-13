@@ -272,6 +272,35 @@ static int read_init(chk *c, const codec_item *it, size_t n, const void *e, int 
     return 1;
 }
 
+static int config_matches(const chk *c) {
+    sqlite3_stmt *st = NULL;
+    int rc =
+        sqlite3_prepare_v2(c->L->db,
+                           "SELECT count(*) FROM main._ledger_meta WHERE typeof(value)='integer' "
+                           "AND ((key='format_version' AND value=?1) OR "
+                           "(key='erasable' AND value=?2) OR (key='row_index' AND value=?3))",
+                           -1, &st, NULL);
+    int ok = 0;
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_int(st, 1, LEDGER_FORMAT_VERSION);
+        sqlite3_bind_int(st, 2, c->erasable);
+        sqlite3_bind_int(st, 3, c->row_index);
+        ok = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 3;
+    }
+    sqlite3_finalize(st);
+    return ok;
+}
+
+/* Keep SQL definitions seen in authenticated entries independently of the schema mirror. */
+static void logged_schema(chk *c, sqlite3_int64 seq, const char *type, const char *name,
+                          const char *ddl) {
+    char *sql = sqlite3_mprintf("INSERT OR REPLACE INTO chk.logged_schema VALUES(%Q,%Q,%Q,%lld)",
+                                type, name, ddl, seq);
+    if (!sql || sexec(c, sql) != SQLITE_OK)
+        problem(c, "schema", seq, "can't record the logged definition of %s", name);
+    sqlite3_free(sql);
+}
+
 static void schema_entry(chk *c, sqlite3_int64 seq, const codec_item *it, size_t n) {
     int ok = it[0].count == 3 && n > 3 && it[3].kind == CI_ARRAY;
     char *stmt = text_at(it, n, 2, &ok);
@@ -286,7 +315,14 @@ static void schema_entry(chk *c, sqlite3_int64 seq, const codec_item *it, size_t
         char *old_sql = text_at(it, n, j + 3, &ok), *new_sql = text_at(it, n, j + 4, &ok);
         char *old_name = it[j].count == 5 ? text_at(it, n, j + 5, &ok) : NULL;
         char *sql = NULL;
-        if (ok && type && name && !strcmp(type, "table")) {
+        if (!type || !name)
+            ok = 0;
+        if (ok && (old_sql || new_sql)) {
+            logged_schema(c, seq, type, name, new_sql);
+            if (old_name)
+                logged_schema(c, seq, type, old_name, NULL);
+        }
+        if (ok && !strcmp(type, "table")) {
             if (old_name)
                 sql = sqlite3_mprintf("UPDATE chk.tables SET name = %Q WHERE active AND name = %Q",
                                       name, old_name);
@@ -321,6 +357,8 @@ static void track_entry(chk *c, sqlite3_int64 seq, const codec_item *it, size_t 
                   ? sqlite3_mprintf("INSERT INTO chk.tables VALUES (%lld, %Q, 1, %lld, %Q)", tbl,
                                     name, seq, create)
                   : NULL;
+        if (ok && name && create)
+            logged_schema(c, seq, "table", name, create);
         sqlite3_free(name);
         sqlite3_free(create);
     } else {
@@ -364,7 +402,7 @@ static void rewind_entry(chk *c, sqlite3_int64 seq, const codec_item *it, size_t
 static sqlite3_int64 pass_log(chk *c) {
     sqlite3_stmt *st;
     sqlite3_int64 expect = 0;
-    if (sqlite3_prepare_v2(c->L->db, "SELECT seq, entry FROM _ledger ORDER BY seq", -1, &st,
+    if (sqlite3_prepare_v2(c->L->db, "SELECT seq, entry FROM main._ledger ORDER BY seq", -1, &st,
                            NULL) != SQLITE_OK)
         return 0;
     while (sqlite3_step(st) == SQLITE_ROW) {
@@ -387,7 +425,7 @@ static sqlite3_int64 pass_log(chk *c) {
         if (seq == 0) {
             if (type != LEDGER_INIT || !read_init(c, it, n, e, len))
                 problem(c, "config", 0, "entry 0 is not a valid INIT");
-            else if (c->erasable != c->L->erasable || c->row_index != c->L->row_index)
+            else if (!config_matches(c))
                 problem(c, "config", 0, "_ledger_meta doesn't match INIT");
             continue;
         }
@@ -432,7 +470,7 @@ static sqlite3_int64 pass_log(chk *c) {
 /* _ledger_tables and the vault, against what pass_log found. */
 static void pass_registry(chk *c) {
     sqlite3_stmt *st, *ins;
-    if (sqlite3_prepare_v2(c->L->db, "SELECT tbl, name, active FROM _ledger_tables", -1, &st,
+    if (sqlite3_prepare_v2(c->L->db, "SELECT tbl, name, active FROM main._ledger_tables", -1, &st,
                            NULL) == SQLITE_OK &&
         sqlite3_prepare_v2(c->s, "INSERT INTO chk.registry VALUES (?1, ?2, ?3)", -1, &ins, NULL) ==
             SQLITE_OK) {
@@ -457,11 +495,12 @@ static void pass_registry(chk *c) {
     }
     /* Vault rows whose entry isn't a row change (its second byte is the type). */
     if (c->erasable &&
-        sqlite3_prepare_v2(c->L->db,
-                           "SELECT v.seq FROM _ledger_vault v LEFT JOIN _ledger l USING (seq) "
-                           "WHERE l.entry IS NULL OR substr(l.entry, 2, 1) NOT IN "
-                           "(x'01', x'02', x'03')",
-                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_prepare_v2(
+            c->L->db,
+            "SELECT v.seq FROM main._ledger_vault v LEFT JOIN main._ledger l USING (seq) "
+            "WHERE l.entry IS NULL OR substr(l.entry, 2, 1) NOT IN "
+            "(x'01', x'02', x'03')",
+            -1, &st, NULL) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW)
             problem(c, "vault", sqlite3_column_int64(st, 0), "a vault row for no change");
         sqlite3_finalize(st);
@@ -474,7 +513,7 @@ static void pass_tree(chk *c, uint64_t leaves) {
     uint64_t size = mmr_size(leaves), count = 0;
     sqlite3_stmt *st;
     ledger_reader r = {c->L->db, NULL, NULL};
-    if (sqlite3_prepare_v2(c->L->db, "SELECT idx, hash FROM _ledger_mmr ORDER BY idx", -1, &st,
+    if (sqlite3_prepare_v2(c->L->db, "SELECT idx, hash FROM main._ledger_mmr ORDER BY idx", -1, &st,
                            NULL) != SQLITE_OK)
         return;
     while (sqlite3_step(st) == SQLITE_ROW) {
@@ -654,6 +693,55 @@ done:
     sqlite3_free(idx);
 }
 
+/* A checked database may be damaged. Only prepare a single ordinary CREATE TABLE
+ * from the log; never execute the logged SQL as a script. */
+static int authorize_replay_create(void *state, int code, const char *x, const char *y,
+                                   const char *db, const char *trigger) {
+    (void)y;
+    if (trigger || (db && strcmp(db, "main")))
+        return SQLITE_DENY;
+    switch (code) {
+    case SQLITE_CREATE_TABLE:
+        *(int *)state = 1;
+        return SQLITE_OK;
+    case SQLITE_CREATE_INDEX:
+    case SQLITE_REINDEX:
+        return x && !strncmp(x, "sqlite_autoindex_", 17) ? SQLITE_OK : SQLITE_DENY;
+    case SQLITE_READ: /* columns named in constraints and generated expressions */
+        return SQLITE_OK;
+    case SQLITE_INSERT:
+    case SQLITE_UPDATE:
+        return x && (!strcmp(x, "sqlite_master") || !strcmp(x, "sqlite_schema")) ? SQLITE_OK
+                                                                                 : SQLITE_DENY;
+    case SQLITE_FUNCTION:
+        return SQLITE_OK; /* trusted_schema is off for functions in schema expressions */
+    default:
+        return SQLITE_DENY;
+    }
+}
+
+static int replay_create(chk *c, const char *sql) {
+    const char *tail = NULL;
+    sqlite3_stmt *st = NULL;
+    int create = 0;
+    int rc = sqlite3_set_authorizer(c->s, authorize_replay_create, &create);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_prepare_v3(c->s, sql, -1, SQLITE_PREPARE_NO_VTAB, &st, &tail);
+    if (rc == SQLITE_OK) {
+        tail += strspn(tail, " \t\r\n");
+        if (!st || !create || *tail)
+            rc = SQLITE_ERROR;
+        else {
+            rc = sqlite3_step(st);
+            if (rc == SQLITE_DONE)
+                rc = SQLITE_OK;
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_set_authorizer(c->s, NULL, NULL);
+    return rc;
+}
+
 /* Moves the replayed rows to the table's new definition, keeping each column's values:
  * by position when the column count is unchanged (a RENAME COLUMN), else by name; new
  * columns get their defaults. ponytail: several renames and adds in one ledger_exec can
@@ -664,7 +752,7 @@ static int migrate(chk *c, ledger_table *t, const char *new_name, const char *ne
     int rc = sql ? sexec(c, sql) : SQLITE_NOMEM;
     sqlite3_free(sql);
     if (rc == SQLITE_OK)
-        rc = sexec(c, new_sql);
+        rc = replay_create(c, new_sql);
     ledger_table t2;
     memset(&t2, 0, sizeof t2);
     if (rc == SQLITE_OK)
@@ -789,7 +877,7 @@ static void replay(chk *c, sqlite3_int64 tbl, const char *name_now, sqlite3_int6
     char *e = NULL;
     memset(&t, 0, sizeof t);
     sqlite3_stmt *st = NULL;
-    if (sexec(c, create_sql) != SQLITE_OK) {
+    if (replay_create(c, create_sql) != SQLITE_OK) {
         problem(c, "table", from, "can't replay %s: %s", name_now, sqlite3_errmsg(c->s));
         return;
     }
@@ -804,9 +892,9 @@ static void replay(chk *c, sqlite3_int64 tbl, const char *name_now, sqlite3_int6
     int ok = made && table_describe(c->s, made, &t, &e) == SQLITE_OK;
     sqlite3_free(made);
     sqlite3_free(e);
-    if (ok &&
-        sqlite3_prepare_v2(c->L->db, "SELECT seq, entry FROM _ledger WHERE seq > ?1 ORDER BY seq",
-                           -1, &st, NULL) == SQLITE_OK) {
+    if (ok && sqlite3_prepare_v2(c->L->db,
+                                 "SELECT seq, entry FROM main._ledger WHERE seq > ?1 ORDER BY seq",
+                                 -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(st, 1, from);
         while (ok && sqlite3_step(st) == SQLITE_ROW) {
             sqlite3_int64 seq = sqlite3_column_int64(st, 0), type, id;
@@ -908,7 +996,7 @@ static void pass_schema(chk *c) {
                            "WHERE name NOT LIKE '\\_ledger%' ESCAPE '\\' AND name NOT LIKE "
                            "'sqlite\\_%' ESCAPE '\\' EXCEPT SELECT type, name, sql FROM "
                            "_ledger_schema) UNION SELECT type, name FROM (SELECT type, name, sql "
-                           "FROM _ledger_schema EXCEPT SELECT type, name, sql FROM "
+                           "FROM main._ledger_schema EXCEPT SELECT type, name, sql FROM "
                            "main.sqlite_schema)",
                            -1, &st, NULL) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW)
@@ -916,20 +1004,45 @@ static void pass_schema(chk *c) {
                     sqlite3_column_text(st, 0), sqlite3_column_text(st, 1));
         sqlite3_finalize(st);
     }
-    /* Tracking triggers that are missing or were made for another version of the table. */
-    if (sqlite3_prepare_v2(
-            c->L->db,
-            "SELECT name FROM _ledger_tables lt WHERE active AND (sql IS NOT "
-            "(SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = lt.name) "
-            "OR (SELECT count(*) FROM main.sqlite_schema WHERE type = 'trigger' AND name IN "
-            "('_ledger_' || tbl || '_insert', '_ledger_' || tbl || '_update', "
-            "'_ledger_' || tbl || '_delete')) <> 3)",
-            -1, &st, NULL) == SQLITE_OK) {
-        while (sqlite3_step(st) == SQLITE_ROW)
-            problem(c, "schema", -1,
-                    "%s: its tracking triggers are missing or out of date, so changes may not "
-                    "be logged; run SELECT ledger_exec('')",
-                    sqlite3_column_text(st, 0));
+    if (sqlite3_prepare_v2(c->s, "SELECT type,name,sql,seq FROM chk.logged_schema", -1, &st,
+                           NULL) == SQLITE_OK) {
+        sqlite3_stmt *actual = NULL;
+        if (sqlite3_prepare_v2(c->L->db,
+                               "SELECT sql FROM main.sqlite_schema "
+                               "WHERE type=?1 AND name=?2",
+                               -1, &actual, NULL) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                sqlite3_bind_value(actual, 1, sqlite3_column_value(st, 0));
+                sqlite3_bind_value(actual, 2, sqlite3_column_value(st, 1));
+                const char *want = (const char *)sqlite3_column_text(st, 2);
+                int step = sqlite3_step(actual);
+                const char *have =
+                    step == SQLITE_ROW ? (const char *)sqlite3_column_text(actual, 0) : NULL;
+                if (want ? (!have || strcmp(want, have)) : step != SQLITE_DONE)
+                    problem(c, "schema", sqlite3_column_int64(st, 3),
+                            "%s %s differs from the last logged definition",
+                            sqlite3_column_text(st, 0), sqlite3_column_text(st, 1));
+                sqlite3_reset(actual);
+            }
+        }
+        sqlite3_finalize(actual);
+        sqlite3_finalize(st);
+    }
+    /* A trigger name alone cannot establish that the trigger records row changes. */
+    if (sqlite3_prepare_v2(c->L->db, "SELECT tbl, name FROM main._ledger_tables WHERE active", -1,
+                           &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *name = (const char *)sqlite3_column_text(st, 1);
+            int match = 0;
+            char *err = NULL;
+            track_verify(c->L, name, sqlite3_column_int64(st, 0), &match, &err);
+            if (!match)
+                problem(c, "schema", -1,
+                        "%s: its tracking triggers are missing or out of date, so changes may not "
+                        "be logged; run SELECT ledger_exec('')",
+                        name);
+            sqlite3_free(err);
+        }
         sqlite3_finalize(st);
     }
 }
@@ -939,8 +1052,9 @@ static void fn_check(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argv;
     ledger *L = sqlite3_user_data(ctx);
     char *err = NULL;
-    L->cfg_loaded = 0; /* read _ledger_meta again: it is one of the things checked */
-    int rc = ledger_config(L, &err);
+    sqlite3_int64 count;
+    /* Confirm the ledger exists without changing the writer's cached configuration. */
+    int rc = ledger_leaves(L, &count, &err);
     if (rc != SQLITE_OK) {
         ledger_result_error(ctx, rc, err);
         return;
@@ -950,18 +1064,30 @@ static void fn_check(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     c.L = L;
     rc = sqlite3_open(":memory:", &c.s);
     if (rc == SQLITE_OK)
-        rc = sexec(&c, "ATTACH ':memory:' AS chk;"
-                       "CREATE TABLE chk.problems(kind TEXT, seq INTEGER, detail TEXT);"
-                       "CREATE TABLE chk.tables(tbl INTEGER PRIMARY KEY, name TEXT, active INT, "
-                       "seq INT, sql TEXT);"
-                       "CREATE TABLE chk.registry(tbl, name, active);"
-                       "CREATE TABLE chk.want(k BLOB PRIMARY KEY, r BLOB, d TEXT);"
-                       "CREATE TABLE chk.have(k BLOB PRIMARY KEY, r BLOB, d TEXT);");
+        rc = sqlite3_set_authorizer(c.s, NULL,
+                                    NULL); /* scratch may have inherited auto-extensions */
+    if (rc == SQLITE_OK)
+        rc = sqlite3_db_config(c.s, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, NULL);
+    if (rc == SQLITE_OK)
+        rc =
+            sexec(&c, "ATTACH ':memory:' AS chk;"
+                      "CREATE TABLE chk.problems(kind TEXT, seq INTEGER, detail TEXT);"
+                      "CREATE TABLE chk.tables(tbl INTEGER PRIMARY KEY, name TEXT, active INT, "
+                      "seq INT, sql TEXT);"
+                      "CREATE TABLE chk.registry(tbl, name, active);"
+                      "CREATE TABLE chk.logged_schema(type TEXT, name TEXT, sql TEXT, seq INTEGER, "
+                      "PRIMARY KEY(type,name)) WITHOUT ROWID;"
+                      "CREATE TABLE chk.want(k BLOB PRIMARY KEY, r BLOB, d TEXT);"
+                      "CREATE TABLE chk.have(k BLOB PRIMARY KEY, r BLOB, d TEXT);");
     if (rc == SQLITE_OK) /* fails without a vault: then every lookup finds nothing */
-        sqlite3_prepare_v2(L->db, "SELECT salt, payload FROM _ledger_vault WHERE seq = ?1", -1,
+        sqlite3_prepare_v2(L->db, "SELECT salt, payload FROM main._ledger_vault WHERE seq = ?1", -1,
                            &c.vault, NULL);
     if (rc == SQLITE_OK) {
         sqlite3_int64 leaves = pass_log(&c);
+        if (leaves == 0)
+            problem(&c, "config", 0, "entry 0 is missing");
+        if (c.erasable && !c.vault)
+            problem(&c, "vault", -1, "erasable ledger has no readable vault");
         pass_registry(&c);
         pass_tree(&c, (uint64_t)leaves);
         pass_schema(&c);
@@ -1086,8 +1212,8 @@ static int describe_tbl(ledger *L, sqlite3_int64 tbl, ledger_table *t, char **er
     sqlite3_stmt *st;
     char *name = NULL;
     memset(t, 0, sizeof *t);
-    if (sqlite3_prepare_v2(L->db, "SELECT name FROM _ledger_tables WHERE tbl = ?1 AND active", -1,
-                           &st, NULL) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(L->db, "SELECT name FROM main._ledger_tables WHERE tbl = ?1 AND active",
+                           -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(st, 1, tbl);
         if (sqlite3_step(st) == SQLITE_ROW)
             name = sqlite3_mprintf("%s", sqlite3_column_text(st, 0));
@@ -1117,7 +1243,7 @@ static int rewind_log(chk *c, sqlite3_int64 target, const char *reason, sqlite3_
         return rfail(err, SQLITE_CORRUPT,
                      "a tree node is missing or malformed; run ledger_check()");
     sqlite3_stmt *st;
-    rc = sqlite3_prepare_v2(L->db, "SELECT entry FROM _ledger WHERE seq = ?1", -1, &st, NULL);
+    rc = sqlite3_prepare_v2(L->db, "SELECT entry FROM main._ledger WHERE seq = ?1", -1, &st, NULL);
     ledger_table t;
     memset(&t, 0, sizeof t);
     for (sqlite3_int64 seq = size - 1; rc == SQLITE_OK && seq > target; seq--) {
@@ -1212,8 +1338,9 @@ static void fn_rewind(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     c.erasable = L->erasable;
     c.replaying = 1; /* parse_row reports nothing */
     if (c.erasable)
-        rc = sqlite3_prepare_v2(L->db, "SELECT salt, payload FROM _ledger_vault WHERE seq = ?1", -1,
-                                &c.vault, NULL);
+        rc =
+            sqlite3_prepare_v2(L->db, "SELECT salt, payload FROM main._ledger_vault WHERE seq = ?1",
+                               -1, &c.vault, NULL);
     /* Undoing a cascade re-inserts children before their parent: check foreign keys at the
      * end. Turning the pragma off again would forget violations, so it is left on inside the
      * caller's transaction; COMMIT turns it off. */

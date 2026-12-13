@@ -170,3 +170,13 @@ Every entry after `INIT` belongs to the nearest `TXN` before it. Each transactio
 the ledger starts with exactly one; a `ROLLBACK TO` that removes it causes a new one to be written.
 `INIT` is not preceded by a `TXN`. A present-day timestamp needs 8 bytes, so a `TXN` entry is
 11 bytes (`82 08 1b` + 8).
+
+
+### JSON inspection
+
+`ledger_entry_json(entry)` returns the entry array as JSON. CBOR text and numbers become
+JSON strings and numbers. BLOBs and invalid UTF-8 text use `{"$b":"<base64>"}`.
+A row payload commitment uses `{"$commit":"<base64>"}` because the original row values
+are separate from the entry. Positive bignums use `{"$uint":"<base64>"}` with a
+big-endian unsigned magnitude. Non-finite reals use `{"$real":"<name>"}`, with
+`Infinity`, `-Infinity`, or `NaN` as the name.

@@ -23,6 +23,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
               (items[i].v.type == CV_TEXT || items[i].v.type == CV_BLOB))) &&
             (items[i].v.p < d || items[i].v.p + items[i].v.n > d + n))
             abort();
+    if (k > 0 && k <= 64) {
+        size_t commitment;
+        if (codec_entry_shape(items, k, &commitment) && commitment != SIZE_MAX && commitment >= k)
+            abort();
+    }
     codec_utf8(d, n);
     return 0;
 }

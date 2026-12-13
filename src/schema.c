@@ -51,9 +51,17 @@ int schema_save_version(ledger *L) {
                         0, NULL, NULL, NULL);
 }
 
-static char *dup_col(sqlite3_stmt *st, int i) {
-    const unsigned char *s = sqlite3_column_text(st, i);
-    return s ? sqlite3_mprintf("%s", s) : NULL;
+static int copy_schema_item(sqlite3_stmt *st, codec_schema_item *it) {
+    const char **fields[] = {&it->type, &it->name, &it->old_sql, &it->new_sql, &it->old_name};
+    memset(it, 0, sizeof *it);
+    for (int i = 0; i < 5; i++) {
+        if (sqlite3_column_type(st, i) != SQLITE_NULL) {
+            const unsigned char *s = sqlite3_column_text(st, i);
+            if (!s || !(*fields[i] = sqlite3_mprintf("%s", s)))
+                return SQLITE_NOMEM;
+        }
+    }
+    return SQLITE_OK;
 }
 
 int schema_sync(ledger *L, const char *stmt, int log, char **err) {
@@ -73,12 +81,9 @@ int schema_sync(ledger *L, const char *stmt, int log, char **err) {
             }
             items = p;
         }
-        codec_schema_item *it = &items[n++];
-        it->type = dup_col(st, 0);
-        it->name = dup_col(st, 1);
-        it->old_sql = dup_col(st, 2);
-        it->new_sql = dup_col(st, 3);
-        it->old_name = dup_col(st, 4);
+        rc = copy_schema_item(st, &items[n++]);
+        if (rc != SQLITE_OK)
+            break;
     }
     sqlite3_finalize(st);
     rc = rc == SQLITE_DONE ? SQLITE_OK : rc;
@@ -157,6 +162,14 @@ int schema_check(ledger *L, char **err) {
 
 static int is_ddl(int code) {
     switch (code) {
+    case SQLITE_CREATE_TEMP_INDEX:
+    case SQLITE_CREATE_TEMP_TABLE:
+    case SQLITE_CREATE_TEMP_TRIGGER:
+    case SQLITE_CREATE_TEMP_VIEW:
+    case SQLITE_DROP_TEMP_INDEX:
+    case SQLITE_DROP_TEMP_TABLE:
+    case SQLITE_DROP_TEMP_TRIGGER:
+    case SQLITE_DROP_TEMP_VIEW:
     case SQLITE_CREATE_INDEX:
     case SQLITE_CREATE_TABLE:
     case SQLITE_CREATE_TRIGGER:
@@ -176,12 +189,31 @@ static int is_ddl(int code) {
 
 static int ledger_name(const char *s) { return s && !sqlite3_strnicmp(s, "_ledger", 7); }
 
+static int tracking_trigger_name(const char *name) {
+    if (!name || sqlite3_strnicmp(name, "_ledger_", 8))
+        return 0;
+    const char *id = name + 8, *p = id;
+    while (*p >= '0' && *p <= '9')
+        p++;
+    return p > id && (!sqlite3_stricmp(p, "_insert") || !sqlite3_stricmp(p, "_update") ||
+                      !sqlite3_stricmp(p, "_delete"));
+}
+
 /* SQLite keeps one authorizer per connection: an application that sets its own replaces
  * this one, and then schema_check() is what logs its DDL. */
 static int authorize(void *p, int code, const char *x, const char *y, const char *db,
                      const char *trigger) {
-    (void)trigger;
     ledger *L = p;
+    if (code == SQLITE_FUNCTION && y && !sqlite3_stricmp(y, "_ledger_append") &&
+        !tracking_trigger_name(trigger))
+        return SQLITE_DENY;
+    if (code == SQLITE_PRAGMA && x && y && !sqlite3_stricmp(x, "recursive_triggers") &&
+        sqlite3_stricmp(y, "on") && sqlite3_stricmp(y, "true") && sqlite3_stricmp(y, "yes") &&
+        strcmp(y, "1"))
+        return SQLITE_DENY;
+    if (is_ddl(code) && L->ddl != LEDGER_DDL_INTERNAL &&
+        (ledger_name(code == SQLITE_ALTER_TABLE ? NULL : x) || ledger_name(y)))
+        return SQLITE_DENY;
     if (L->ddl == LEDGER_DDL_USER) { /* statements run by ledger_exec */
         if (code == SQLITE_TRANSACTION || code == SQLITE_SAVEPOINT || code == SQLITE_ATTACH ||
             code == SQLITE_DETACH)
@@ -189,9 +221,7 @@ static int authorize(void *p, int code, const char *x, const char *y, const char
         if (!is_ddl(code))
             return SQLITE_OK;
         L->saw_ddl = 1;
-        /* For ALTER TABLE, x is the schema and y the table. */
-        return ledger_name(code == SQLITE_ALTER_TABLE ? NULL : x) || ledger_name(y) ? SQLITE_DENY
-                                                                                    : SQLITE_OK;
+        return SQLITE_OK;
     }
     if (L->ddl || !L->inited || !is_ddl(code))
         return SQLITE_OK;
@@ -288,10 +318,10 @@ static void fn_exec(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
             rc = schema_save_version(L);
         if (rc != SQLITE_OK && !err)
             failf(&err, rc, sqlite3_errmsg(L->db));
-        sqlite3_exec(L->db,
-                     rc == SQLITE_OK ? "RELEASE ledger_exec"
-                                     : "ROLLBACK TO ledger_exec; RELEASE ledger_exec",
-                     NULL, NULL, NULL);
+        if (rc == SQLITE_OK)
+            rc = sqlite3_exec(L->db, "RELEASE ledger_exec", NULL, NULL, &err);
+        if (rc != SQLITE_OK)
+            sqlite3_exec(L->db, "ROLLBACK TO ledger_exec; RELEASE ledger_exec", NULL, NULL, NULL);
     }
     L->ddl = 0;
     if (rc != SQLITE_OK)

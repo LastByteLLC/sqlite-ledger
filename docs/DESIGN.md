@@ -76,8 +76,9 @@ old key, new key, old row, new row; DELETE: old key, old row). No lookups happen
   `ledger_track` refuses wider tables. *Upgrade path:* split the call across several statements.
 - `_ledger_append` is not `SQLITE_INNOCUOUS` (it writes). With `PRAGMA trusted_schema = OFF`,
   writes to tracked tables therefore fail instead of going unlogged.
-- Anyone can call `_ledger_append` directly and add a row entry that matches no real change;
-  `ledger_check()` (step 7) finds it, because replaying the log no longer gives the table.
+- The authorizer restricts `_ledger_append` to tracking triggers and keeps
+  `recursive_triggers` enabled. Tracked primary keys must contain no NULL values so replay has
+  a stable identity for every row.
 
 ### Transactions
 
@@ -249,8 +250,8 @@ table-valued function: no virtual table code; `json_each` gives the rows.)
   lone peak; the table replay catches the second for row changes.
 - **Vault:** each row change's vault row hashes to its commitment and decodes; no vault row
   without a row change.
-- **Schema:** no unlogged changes (`sqlite_schema` vs `_ledger_schema`); tracking triggers present
-  and current.
+- **Schema:** compares `sqlite_schema` with the mirror and the last recorded definitions.
+  It compares the complete SQL of each tracking trigger with the expected definition.
 - **Tables:** each tracked table is replayed from its `TRACK` entry in a private in-memory
   database, created from the logged `CREATE` and moved through each logged change to it. Each
   UPDATE's and DELETE's old values must match the replayed row, each INSERT's key must be new.
@@ -313,7 +314,9 @@ Rewinding a rewind works, because it is just more entries. Cost is O(changes sin
 
 ## Query functions
 
-All return row data as JSON, built by one shared decoder (`ledger_entry_json(entry)`).
+Use `ledger_entry_json(entry)` to inspect canonical entry bytes as a JSON array. This
+function reads the entry bytes alone. See [FORMAT.md](FORMAT.md) for the binary and
+non-finite value representations.
 
 | Function | Returns | How |
 |----------|---------|-----|
@@ -333,7 +336,7 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 | 0b | ~~Read the draft~~ (-01); `docs/FORMAT.md`: tree section done, entry section to do | 0a | The format is fixed from here. ~~DDL from a SQL function~~ and ~~CBOR library~~ done |
 | 0c | ~~CI: ASan/UBSan, fuzz job, wasm tests~~; first real CI run still to do | — | |
 | 1 | MMR core `src/mmr.c` (no SQLite): append, peaks, proofs, verification | 0b | Done: WG known answers; every proof to 2⁸ leaves, pairs to 2⁷, sizes near 2¹⁰ |
-| 2 | Entry codec `src/codec.c`: all types, commitment form, canonical decode, JSON decoder | 0b | Done except decoding to JSON / SQL values, which comes with its first users (steps 7–9) |
+| 2 | Entry codec `src/codec.c`: all types, commitment form, canonical decode, JSON decoder | 0b | Canonical encoder and item decoder in `codec.c`; SQL JSON renderer in `entry_json.c` |
 | 3 | Storage and `ledger_append`: `ledger_init`, tables, guard triggers, vault, `TXN` headers, hooks | 1, 2 | Done (`src/store.c`); test build adds `ledger_test_append` |
 | 4 | Tracking: `ledger_track`/`ledger_untrack`, row index | 3 | Done (`src/track.c`); every case tested |
 | 5 | Schema logging: `ledger_exec`, authorizer, fallback detection | 4 | Done (`src/schema.c`, `test/sql/schema.sql`) |

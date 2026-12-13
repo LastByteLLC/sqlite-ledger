@@ -10,7 +10,7 @@ the log takes O(log n) hashes, and so does proving that a newer log only appends
 
 > **Status: pre-alpha.** Working: `ledger_init`, `ledger_track` / `ledger_untrack` (every
 > INSERT, UPDATE and DELETE on a tracked table is logged), `ledger_exec` (schema changes),
-> `ledger_check`, `ledger_rewind`, `ledger_size`, `ledger_peaks`, and the proof functions. The
+> `ledger_entry_json`, `ledger_check`, `ledger_rewind`, `ledger_size`, `ledger_peaks`, and the proof functions. The
 > Merkle Mountain Range passes the IETF working group's vectors. Not yet: erase and the query
 > functions.
 > The API below is the design target and may change.
@@ -69,6 +69,9 @@ SELECT ledger_verify_consistency(500, 1000, proof, old_peaks, new_peaks);
 -- DDL fails with "not authorized"). DDL made elsewhere is logged at the next logged change; if it
 -- changed a tracked table, writes to it fail until SELECT ledger_exec('') rebuilds its triggers.
 SELECT ledger_exec('ALTER TABLE accounts ADD COLUMN note TEXT');
+
+-- Decode an entry from the ledger into the JSON equivalent of its CBOR array.
+SELECT seq, ledger_entry_json(entry) FROM _ledger ORDER BY seq;
 
 -- Integrity check: a JSON array of problems (tree, entries, vault, schema, table contents);
 -- '[]' = intact. O(n). One row per problem:
@@ -229,6 +232,7 @@ src/store.c          ledger tables, ledger_init, appending, ledger_size, ledger_
 src/proof.c          ledger_prove, ledger_consistency, ledger_verify_*
 src/track.c          ledger_track, ledger_untrack, and the trigger callback _ledger_append
 src/schema.c         ledger_exec, the DDL authorizer, and detection of unlogged DDL
+src/entry_json.c     ledger_entry_json adapter over the canonical codec
 src/check.c          ledger_check (entries, tree, vault, schema, a replay of each table) and
                      ledger_rewind
 src/codec.c, codec.h entry encoder and canonical-CBOR check (no SQLite)

@@ -34,7 +34,8 @@ LEDGER_API int sqlite3_ledger_init(sqlite3 *db, char **pzErrMsg, const sqlite3_a
     SQLITE_EXTENSION_INIT2(pApi);
     ledger *L = store_open(db);
     if (!L || proof_register(db, L) != SQLITE_OK || track_register(db, L) != SQLITE_OK ||
-        schema_register(db, L) != SQLITE_OK || check_register(db, L) != SQLITE_OK) {
+        schema_register(db, L) != SQLITE_OK || check_register(db, L) != SQLITE_OK ||
+        entry_json_register(db) != SQLITE_OK) {
         *pzErrMsg = sqlite3_mprintf("ledger: out of memory, or function registration failed");
         return SQLITE_ERROR;
     }

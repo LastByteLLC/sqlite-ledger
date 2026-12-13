@@ -83,6 +83,7 @@ void table_free(ledger_table *t);
 
 /* Registers ledger_check and ledger_rewind. */
 int check_register(sqlite3 *db, ledger *L);
+int entry_json_register(sqlite3 *db);
 
 /* Registers ledger_track, ledger_untrack and _ledger_append. */
 int track_register(sqlite3 *db, ledger *L);
@@ -96,6 +97,7 @@ int track_triggers(ledger *L, int create, char **err);
 /* Finds tracked tables whose triggers are missing or were made for different table SQL.
  * fix: remakes them; else fails naming the first. */
 int track_stale(ledger *L, int fix, char **err);
+int track_verify(ledger *L, const char *name, sqlite3_int64 tbl, int *match, char **err);
 
 /* Sets the authorizer and registers ledger_exec. */
 int schema_register(sqlite3 *db, ledger *L);

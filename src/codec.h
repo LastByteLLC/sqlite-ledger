@@ -89,4 +89,8 @@ size_t codec_items(const uint8_t *e, size_t n, codec_item *out, size_t cap);
  * minimal positive bignums, and CODEC_TAG_BYTES_TEXT on byte strings. */
 int codec_canonical(const uint8_t *e, size_t n);
 
+/* Checks the required fields of a decoded format 1 entry. If the row payload is a
+ * commitment, writes its item index to commitment, otherwise writes SIZE_MAX. */
+int codec_entry_shape(const codec_item *it, size_t n, size_t *commitment);
+
 #endif

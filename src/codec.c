@@ -384,7 +384,7 @@ static int reencode(QCBORDecodeContext *d, QCBOREncodeContext *e) {
 }
 
 int codec_canonical(const uint8_t *e, size_t n) {
-    if (n == 0)
+    if (!e || n == 0)
         return 0;
     uint8_t *out = malloc(n);
     if (!out)
@@ -460,4 +460,129 @@ size_t codec_items(const uint8_t *e, size_t n, codec_item *out, size_t cap) {
         k++;
     }
     return k;
+}
+
+static size_t after_item(const codec_item *it, size_t n, size_t pos) {
+    size_t end = pos + 1;
+    while (end < n && it[end].depth > it[pos].depth)
+        end++;
+    return end;
+}
+
+static int value_type(const codec_item *it, int type) {
+    return it->kind == CI_VALUE && it->v.type == type;
+}
+
+static int nonnegative(const codec_item *it) { return value_type(it, CV_INT) && it->v.i >= 0; }
+
+static int text_or_null(const codec_item *it) {
+    return value_type(it, CV_TEXT) || value_type(it, CV_NULL);
+}
+
+static int list_values(const codec_item *it, size_t n, size_t pos) {
+    if (it[pos].kind != CI_ARRAY || it[pos].count >= n - pos)
+        return 0;
+    for (size_t k = 1; k <= it[pos].count; k++)
+        if (it[pos + k].kind != CI_VALUE || it[pos + k].depth != it[pos].depth + 1)
+            return 0;
+    return 1;
+}
+
+static int init_fields(const codec_item *it, size_t n, size_t pos) {
+    const char *options[] = {"erasable", "row_index"};
+    if (it[pos].kind != CI_ARRAY || it[pos++].count != 2 || n - pos < 6)
+        return 0;
+    for (size_t k = 0; k < 2; k++, pos += 3) {
+        size_t len = strlen(options[k]);
+        if (it[pos].kind != CI_ARRAY || it[pos].count != 2 || !value_type(it + pos + 1, CV_TEXT) ||
+            it[pos + 1].v.n != len || memcmp(it[pos + 1].v.p, options[k], len) ||
+            it[pos + 2].kind != CI_BOOL)
+            return 0;
+    }
+    return 1;
+}
+
+static int schema_fields(const codec_item *it, size_t n, size_t pos) {
+    if (it[pos].kind != CI_ARRAY)
+        return 0;
+    size_t end = after_item(it, n, pos);
+    for (size_t i = pos + 1; i < end; i = after_item(it, n, i)) {
+        if (!list_values(it, n, i) || it[i].count < 4 || it[i].count > 5 ||
+            !value_type(it + i + 1, CV_TEXT) || !value_type(it + i + 2, CV_TEXT) ||
+            !text_or_null(it + i + 3) || !text_or_null(it + i + 4) ||
+            (it[i].count == 5 && !value_type(it + i + 5, CV_TEXT)))
+            return 0;
+    }
+    return 1;
+}
+
+static int update_mask(const codec_item *it) {
+    return it->kind == CI_UINT || it->kind == CI_BIGNUM || (value_type(it, CV_INT) && it->v.i > 0);
+}
+
+static size_t mask_count(const codec_item *it) {
+    size_t count = 0;
+    if (it->kind == CI_BIGNUM) {
+        for (size_t i = 0; i < it->v.n; i++)
+            for (unsigned b = it->v.p[i]; b; b >>= 1)
+                count += b & 1u;
+    } else {
+        for (uint64_t b = it->kind == CI_UINT ? it->u : (uint64_t)it->v.i; b; b >>= 1)
+            count += (size_t)(b & 1u);
+    }
+    return count;
+}
+
+static int change_fields(const codec_item *it, size_t n, int op, const size_t *f,
+                         size_t *commitment) {
+    if (!list_values(it, n, f[2]) || !it[f[2]].count)
+        return 0;
+    if (op == 9)
+        return text_or_null(it + f[3]);
+    if (op == 2 && !update_mask(it + f[3]))
+        return 0;
+    size_t p = f[op == 2 ? 4 : 3];
+    if (value_type(it + p, CV_BLOB) && it[p].v.n == 32) {
+        *commitment = p;
+        return 1;
+    }
+    if (op != 2)
+        return list_values(it, n, p);
+    if (it[p].kind != CI_ARRAY || it[p].count != 2 || p + 1 >= n || !list_values(it, n, p + 1))
+        return 0;
+    size_t q = after_item(it, n, p + 1);
+    return q < n && list_values(it, n, q) && it[p + 1].count == it[q].count &&
+           it[q].count == mask_count(it + f[3]);
+}
+
+int codec_entry_shape(const codec_item *it, size_t n, size_t *commitment) {
+    static const unsigned char required[] = {3, 4, 5, 4, 3, 4, 2, 5, 2, 4};
+    *commitment = SIZE_MAX;
+    if (n < 2 || it[0].kind != CI_ARRAY || !nonnegative(it + 1) || it[1].v.i > 9)
+        return 0;
+    int op = (int)it[1].v.i;
+    size_t f[5] = {1};
+    for (size_t k = 1; k < required[op]; k++) {
+        f[k] = after_item(it, n, f[k - 1]);
+        if (f[k] >= n || it[f[k]].depth != 1)
+            return 0;
+    }
+    const codec_item *a = it + f[1];
+    switch (op) {
+    case 0:
+        return nonnegative(a) && a->v.i == 1 && init_fields(it, n, f[2]);
+    case 4:
+        return text_or_null(a) && schema_fields(it, n, f[2]);
+    case 5:
+        return nonnegative(a) && value_type(it + f[2], CV_TEXT) && value_type(it + f[3], CV_TEXT);
+    case 6:
+        return nonnegative(a);
+    case 7:
+        return nonnegative(a) && nonnegative(it + f[2]) && value_type(it + f[3], CV_BLOB) &&
+               it[f[3]].v.n % 32 == 0 && text_or_null(it + f[4]);
+    case 8:
+        return value_type(a, CV_INT);
+    default:
+        return nonnegative(a) && change_fields(it, n, op, f, commitment);
+    }
 }

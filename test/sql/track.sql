@@ -106,8 +106,8 @@ SELECT ledger_track('t') = 1;
 SELECT tbl = 6 FROM _ledger_tables WHERE name = 't' AND active;
 
 -- Only triggers should call _ledger_append.
--- error: bad _ledger_append() call
-SELECT _ledger_append(1, 9, 1, 1);
+-- error: not authorized to use function
+SELECT _ledger_append(1, 1, 1, 123, 123, 'unlogged');
 
 -- The log replays to the tables.
 SELECT ledger_check() = '[]';
