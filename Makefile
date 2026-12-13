@@ -30,8 +30,9 @@ SRC := $(wildcard src/*.c)
 HDR := $(wildcard src/*.h) $(wildcard vendor/*/*.h vendor/*/src/*.h vendor/*/inc/qcbor/*.h)
 INC := -Ivendor/sha-2 -Ivendor/qcbor/inc -Ivendor/qcbor/inc/qcbor -DQCBOR_DISABLE_FLOAT_HW_USE
 LIB := build/ledger.$(EXT)
+TEST_LIB := build/ledger_test.$(EXT)
 FMT := $(SRC) $(wildcard src/*.h) $(wildcard test/*.c)
-TESTS := build/test_load build/test_sha256 build/test_cbor build/test_mmr
+TESTS := build/test_load build/test_sha256 build/test_cbor build/test_mmr build/test_sql build/test_store
 
 .PHONY: all test sanitize fuzz wasm wasm-test format format-check lint clean
 
@@ -42,6 +43,17 @@ all: $(LIB)
 $(LIB): $(SRC) $(VENDOR_SRC) $(HDR) | build
 	$(CC) $(STD) $(WARN) $(CFLAGS) -fPIC -fvisibility=hidden $(SHARED) $(INC) $(SQLITE_CFLAGS) \
 		-o $@ $(SRC) $(VENDOR_SRC)
+
+# The test build adds ledger_test_append(), which appends raw entry bytes.
+$(TEST_LIB): $(SRC) $(VENDOR_SRC) $(HDR) | build
+	$(CC) $(STD) $(WARN) $(CFLAGS) -DLEDGER_TESTING -fPIC -fvisibility=hidden $(SHARED) $(INC) \
+		$(SQLITE_CFLAGS) -o $@ $(SRC) $(VENDOR_SRC)
+
+build/test_sql: test/test_sql.c | build
+	$(CC) $(STD) $(WARN) $(CFLAGS) $(SQLITE_CFLAGS) -o $@ $< $(SQLITE_LIBS)
+
+build/test_store: test/test_store.c src/mmr.c src/mmr.h vendor/sha-2/sha-256.c | build
+	$(CC) $(STD) $(WARN) $(CFLAGS) $(INC) $(SQLITE_CFLAGS) -o $@ $(filter %.c,$^) $(SQLITE_LIBS)
 
 build/test_load: test/test_load.c | build
 	$(CC) $(STD) $(WARN) $(CFLAGS) $(SQLITE_CFLAGS) -o $@ $< $(SQLITE_LIBS)
@@ -55,11 +67,13 @@ build/test_cbor: test/test_cbor.c $(wildcard vendor/qcbor/src/*.c) | build
 build/test_mmr: test/test_mmr.c test/mmr_vectors.h src/mmr.c src/mmr.h vendor/sha-2/sha-256.c | build
 	$(CC) $(STD) $(WARN) $(CFLAGS) $(INC) -o $@ $(filter %.c,$^)
 
-test: $(LIB) $(TESTS)
+test: $(LIB) $(TEST_LIB) $(TESTS)
 	./build/test_sha256
 	./build/test_mmr
 	./build/test_cbor
 	./build/test_load build/ledger
+	./build/test_sql build/ledger_test test/sql/*.sql
+	./build/test_store build/ledger_test
 
 # Tests under AddressSanitizer + UndefinedBehaviorSanitizer.
 SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
@@ -113,7 +127,7 @@ format-check:
 	$(CLANG_FORMAT) --dry-run --Werror $(FMT)
 
 lint:
-	$(CLANG_TIDY) $(SRC) -- $(STD) $(LINT_SYS) $(INC) $(subst -I,-isystem ,$(SQLITE_CFLAGS))
+	$(CLANG_TIDY) $(SRC) -- $(STD) $(LINT_SYS) $(subst -I,-isystem ,$(INC) $(SQLITE_CFLAGS))
 
 build:
 	mkdir -p build

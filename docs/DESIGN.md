@@ -69,8 +69,9 @@ SQLite allows one writer at a time, so a transaction's entries are always next t
 the log. The first logged write of each transaction appends `TXN [8, ts]`; every entry up to the
 next `TXN` belongs to that transaction. The timestamp is stored once per transaction, not per row.
 
-- A commit hook and a rollback hook clear the connection's "header written" flag. Both chain to
-  any hook the application set before loading the extension.
+- A commit hook and a rollback hook clear the connection's "header written" flag. SQLite can't
+  chain hooks, so the ledger owns both: applications must not set them on a ledger connection.
+  If one is replaced, the next logged write fails instead of writing a wrong grouping.
 - `ledger_append` already reads the log size. If a `ROLLBACK TO` removed the header (its seq is no
   longer below the size), the next append writes a new one.
 
@@ -156,9 +157,12 @@ _ledger_rowidx(tbl, key BLOB, seq, PRIMARY KEY (tbl, key, seq)) WITHOUT ROWID   
 
 Leaf hashes are not stored, because they can be recomputed from `entry`. `_ledger_mmr` holds
 interior nodes only, about 32 bytes per change. Later, a setting could store only nodes at height
-≥ k, saving about 2ᵏ× the space but making each proof rehash up to 2ᵏ leaves. `BEFORE
-UPDATE/DELETE` triggers `RAISE(ABORT)` on every ledger table, except deletes from `_ledger_vault`
-made by `ledger_erase`.
+≥ k, saving about 2ᵏ× the space but making each proof rehash up to 2ᵏ leaves.
+
+Guard triggers on every ledger table `RAISE(ABORT)` on any write the extension isn't making itself
+(it sets a flag that the internal function `_ledger_writing()` reports). `_ledger`, `_ledger_mmr`
+and `_ledger_rowidx` also refuse every update and delete. On a connection without the extension the
+guards fail with `no such function`, which also blocks the write.
 
 ## Integrity check: `ledger_check()`
 
@@ -210,15 +214,15 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 
 | # | Step | Depends on | Notes |
 |---|------|-----------|-------|
-| 0a | Settle the open decisions below | — | |
+| 0a | ~~Settle the format decisions~~ (accepted) | — | |
 | 0b | ~~Read the draft~~ (-01); `docs/FORMAT.md`: tree section done, entry section to do | 0a | The format is fixed from here. ~~DDL from a SQL function~~ and ~~CBOR library~~ done |
 | 0c | ~~CI: ASan/UBSan, fuzz job, wasm tests~~; first real CI run still to do | — | |
 | 1 | MMR core `src/mmr.c` (no SQLite): append, peaks, proofs, verification | 0b | Done: WG known answers; every proof to 2⁸ leaves, pairs to 2⁷, sizes near 2¹⁰ |
 | 2 | Entry codec `src/codec.c`: all types, commitment form, canonical decode, JSON decoder | 0b | Alongside step 1. Round trips, same bytes native/wasm, decoder fuzz target |
-| 3 | Storage and `ledger_append`: `ledger_init`, tables, guard triggers, vault, `TXN` headers, hooks | 1, 2 | |
+| 3 | Storage and `ledger_append`: `ledger_init`, tables, guard triggers, vault, `TXN` headers, hooks | 1, 2 | Done (`src/store.c`); test build adds `ledger_test_append` |
 | 4 | Tracking: `ledger_track`/`ledger_untrack`, row index | 3 | One test per case in "Capturing changes" |
 | 5 | Schema logging: `ledger_exec`, authorizer, fallback detection | 4 | |
-| 6 | Proofs: `ledger_size`, `ledger_peaks`, `ledger_prove`, `ledger_consistency`, `ledger_verify_*` | 1, 3 | Alongside 4–5 |
+| 6 | Proofs: ~~`ledger_size`, `ledger_peaks`~~, `ledger_prove`, `ledger_consistency`, `ledger_verify_*` | 1, 3 | Alongside 4–5 |
 | 7 | `ledger_check()` | 4–6 | One tamper test per check |
 | 8 | `ledger_rewind()` | 5, 7 | Forward → rewind → contents match, log only grew, check passes |
 | 9 | `ledger_changes`, `ledger_history` | 4 | Alongside 5–8 |
@@ -228,13 +232,11 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 | 13 | Checkpoints: `VACUUM INTO` snapshot + logged state hash; speeds up as_of, check, long rewinds | 7–10 | |
 | 14 | Benchmarks (per row, per transaction, both modes), release files, docs | all | v0.1 |
 
-## Open decisions
+## Decisions log
 
-Proposed answers are what the plan above assumes.
+**Format decisions: accepted 2026-12-13.**
 
-**Change the format (settle in 0a):**
-
-| # | Decision | Proposed |
+| # | Decision | Accepted |
 |---|----------|----------|
 | A | `TXN` header entry per transaction | Yes |
 | D | Timestamp only in `TXN` | Yes |
@@ -243,7 +245,9 @@ Proposed answers are what the plan above assumes.
 | V | Default when `ledger_init` isn't called | `{}` (not erasable) |
 | W | Primary keys in plain text in erasable mode | Yes; document surrogate keys |
 
-**Don't change the format:**
+Also accepted: leaf hashes follow draft -01 exactly (FORMAT.md §1).
+
+**Don't change the format (proposed; open until the step that needs them):**
 
 | # | Decision | Proposed |
 |---|----------|----------|
@@ -257,7 +261,7 @@ Proposed answers are what the plan above assumes.
 | R | BLOB / non-UTF-8 text in JSON output | `{"$b": "<base64>"}` |
 | S | Shape of `ledger_as_of` | Fixed columns `(key, row JSON)` |
 | T | `ledger_changeset` across a schema change | Refuse; caller splits the range |
-| U | Commit/rollback hooks vs the application's own | Chain; document load order |
+| U | Commit/rollback hooks vs the application's own | **Settled:** chaining is impossible (`sqlite3_commit_hook` returns only the previous argument, not the function). The ledger owns both hooks; if anything replaces them, logged writes fail |
 
 ## Findings
 

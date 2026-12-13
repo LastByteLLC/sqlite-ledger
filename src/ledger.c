@@ -6,8 +6,9 @@
  * into SQLite statically (-DSQLITE_CORE, e.g. for WebAssembly), register it
  * with sqlite3_auto_extension().
  */
-#include <sqlite3ext.h>
 #include <stddef.h>
+
+#include "ledger_int.h"
 SQLITE_EXTENSION_INIT1
 
 #define LEDGER_VERSION "0.0.1"
@@ -29,9 +30,12 @@ static void ledger_version(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 LEDGER_API int sqlite3_ledger_init(sqlite3 *db, char **pzErrMsg, const sqlite3_api_routines *pApi);
 
 LEDGER_API int sqlite3_ledger_init(sqlite3 *db, char **pzErrMsg, const sqlite3_api_routines *pApi) {
-    (void)pzErrMsg;
     (void)pApi; /* unused when built with SQLITE_CORE */
     SQLITE_EXTENSION_INIT2(pApi);
+    if (!store_open(db)) {
+        *pzErrMsg = sqlite3_mprintf("ledger: out of memory, or function registration failed");
+        return SQLITE_ERROR;
+    }
     return sqlite3_create_function(db, "ledger_version", 0,
                                    SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, NULL,
                                    ledger_version, NULL, NULL);

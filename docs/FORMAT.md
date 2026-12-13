@@ -75,5 +75,38 @@ The draft's CBOR/COSE receipts can be built from these values later without chan
 
 ## 2. Entries
 
-Owned by build step 2. Until then, [DESIGN.md](DESIGN.md#entry-format-deterministic-cbor) is the
-reference.
+Each `_ledger.entry` is one deterministic CBOR array whose first element is the entry type. The
+full list is owned by build step 2; until then
+[DESIGN.md](DESIGN.md#entry-format-deterministic-cbor) is the reference. The two entries storage
+writes itself are fixed here.
+
+### INIT (seq 0)
+
+```
+[0, format_version, [[name, value], ...]]
+```
+
+Options are sorted by name (bytewise) and every known option is present. Format version 1 has
+two, both booleans. The default ledger's entry is 27 bytes:
+
+```
+83                          array(3)
+   00                       INIT
+   01                       format_version 1
+   82                       array(2)
+      82 68 6572617361626c65 f4         ["erasable", false]
+      82 69 726f775f696e646578 f4       ["row_index", false]
+```
+
+A reader must refuse a log whose `INIT` has a version or option name it doesn't know.
+
+### TXN
+
+```
+[8, ts]        ts = milliseconds since 1970-01-01 UTC, from SQLite's clock
+```
+
+Every entry after `INIT` belongs to the nearest `TXN` before it. Each transaction that writes to
+the ledger starts with exactly one; a `ROLLBACK TO` that removes it causes a new one to be written.
+`INIT` is not preceded by a `TXN`. A present-day timestamp needs 8 bytes, so a `TXN` entry is
+11 bytes (`82 08 1b` + 8).
