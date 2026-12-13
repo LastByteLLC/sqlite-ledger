@@ -17,7 +17,7 @@ use it; this file covers the decisions behind it, the order of the work, and wha
 | Rewind | Inverse replay over the whole database, written as new logged changes plus a `REWIND` entry |
 | Erasure | Optional, for the whole ledger (`erasable` config). Row data is committed by salted hash, values live in a deletable vault |
 | Querying | Change feed, row history, diff, as-of, SQLite changeset export |
-| Checkpoints / snapshots | Later (step 13) |
+| Checkpoints / snapshots | Verified compact database copies for non-erasable ledgers |
 | Actor / "who" | Not in scope |
 
 ## Guarantees and limits
@@ -166,7 +166,8 @@ TRACK    [5, tbl, name, create_sql]
 UNTRACK  [6, tbl]
 REWIND   [7, target_seq, size_before, peaks_before, reason]
 TXN      [8, ts]                                        # starts each transaction
-ERASE    [9, tbl, key, reason]
+ERASE    [9, tbl, key, reason / null]
+CHECKPOINT [10, size, peaks, file_sha256]
 ```
 
 - `tbl` is a small integer assigned by `TRACK`, so table names are not repeated in every entry.
@@ -192,7 +193,9 @@ comes from `sqlite3_randomness`, which also works on wasm. The salt and `cbor(P)
 
 - One hash per change, not per value: about 35 bytes in the entry plus the vault row.
 - `ledger_erase(tbl, key, reason)` deletes the vault rows of every change to that key and appends
-  `ERASE`. The tree and all proofs stay valid.
+  `ERASE` and returns the number of deleted vault rows. The tree and all proofs stay valid.
+  A newly recorded key-changing UPDATE commits both keys so the change can be erased under either.
+  Older UPDATE entries without a committed new key can be erased under the recorded old key.
 - Primary keys, table names and schema SQL stay in plain text: history, rewind and changeset
   export need the key. Use surrogate keys for tables that hold personal data.
 - Rewind refuses to restore an erased change. Query functions show an erased change as
@@ -225,7 +228,8 @@ A table-valued function that returns one row per problem; an empty result means 
 
 1. **Tree:** recompute every leaf and interior node, then compare the peaks. O(n).
 2. **Table contents:** replay the ledger into temporary tables and compare them with the real
-   tables. O(n) now; checkpoints will later limit this to the changes since the last checkpoint.
+   tables. An explicitly supplied, verified checkpoint seeds replay so only later row
+   changes are applied. The tree and schema checks still inspect the log.
 3. **Schema:** compare the tracked triggers and `sqlite_schema` with the last `SCHEMA`/`TRACK`
    entries.
 4. **Config:** `_ledger_meta` matches entry 0.
@@ -252,8 +256,9 @@ table-valued function: no virtual table code; `json_each` gives the rows.)
   and there are exactly as many nodes as the entry count needs. Without peaks stored elsewhere
   this can't catch a rewrite that recomputes every node, nor a changed entry that is still a
   lone peak; the table replay catches the second for row changes.
-- **Vault:** each row change's vault row hashes to its commitment and decodes; no vault row
-  without a row change.
+- **Vault:** each available vault row hashes to its commitment and decodes. Every missing
+  payload must have a later matching ERASE entry, and no covered payload may still exist.
+  Replay tracks erased keys without reconstructing their erased row values.
 - **Schema:** compares `sqlite_schema` with the mirror and the last recorded definitions.
   It compares the complete SQL of each tracking trigger with the expected definition.
 - **Tables:** each tracked table is replayed from its `TRACK` entry in a private in-memory
@@ -287,12 +292,13 @@ Rewinding a rewind works, because it is just more entries. Cost is O(changes sin
   integer from 0 to `ledger_size() - 1`; the last entry is allowed and undoes nothing (the
   `REWIND` is still written). `reason` may be NULL.
 - First it logs any DDL made without `ledger_exec` (and remakes stale triggers), so that DDL
-  then blocks the rewind like any other `SCHEMA` entry.
+  then blocks the rewind like any other `SCHEMA` entry. A TEMP trigger on a table being
+  rewound also blocks rewind, since it could cause an unplanned connection-local side effect.
 - Each undo must find the row exactly as the change left it: a `DELETE` of the whole row as
   inserted, an `UPDATE ... WHERE` the new key and new values, an `INSERT OR ABORT` (the `OR`
   overrides a table's own `ON CONFLICT REPLACE`). If a row was changed without being logged,
   the rewind stops, names the entry, and points at `ledger_check()`. Nothing is written.
-- `TXN`, `REWIND` and `ERASE` entries are skipped. An erasable ledger reads the old values from
+- `TXN`, `REWIND`, `ERASE`, and `CHECKPOINT` entries are skipped. An erasable ledger reads the old values from
   the vault; a change with no vault row (erased) stops the rewind.
 - Foreign keys are deferred (`PRAGMA defer_foreign_keys`) and checked when the rewind's
   savepoint is released. If the result breaks one, the rewind fails and leaves nothing.
@@ -302,6 +308,21 @@ Rewinding a rewind works, because it is just more entries. Cost is O(changes sin
   inverse; replaying the tables already checks the values.
 
 Open issues and edge cases: R1–R9 in [ISSUES.md](ISSUES.md).
+
+## Checkpoints
+
+`ledger_checkpoint(path)` requires an absolute path and autocommit. It uses a SQLite
+backup and `VACUUM INTO` to create a compact copy of main. It verifies the source and
+the exported image, then appends a receipt for the captured prefix and the SHA-256
+of the exact file bytes. The return value is the CHECKPOINT entry sequence.
+The file and the live ledger are separate, so a failed receipt append may leave an
+unverified file. No snapshot is created for an erasable ledger because a backup
+would preserve vault payloads past their erasure.
+
+`ledger_checkpoint_verify(path)` checks the file digest and recorded peaks.
+`ledger_check(path)` reads the verified image and skips replaying tracked rows
+already represented by that snapshot. Rewind can cross a checkpoint receipt and
+still records every compensating row change.
 
 ## Query functions
 
@@ -330,14 +351,14 @@ SELECT * FROM ledger_history('w', '[1, "x"]');  -- composite key: a JSON array, 
 
 - Columns `seq, txn, ts, op, tbl, key, old, new`. `txn` is the seq of the transaction's `TXN`
   entry, `ts` its timestamp. `INIT` and `TXN` entries are not rows. `op` is `insert`, `update`,
-  `delete`, `schema`, `track`, `untrack`, `rewind` or `erase`.
+  `delete`, `schema`, `track`, `untrack`, `rewind`, `erase` or `checkpoint`.
 - `key` is a JSON array. Row changes: `old`/`new` are objects keyed by column name (an
   UPDATE's hold the changed columns only). Other entries: `new` is a JSON array of the entry's
   fields after the type.
 - JSON values are written as `ledger_entry_json` writes them (FORMAT.md, "JSON inspection"):
   BLOBs and non-UTF-8 text `{"$b": "<base64>"}` (decision R), infinities
   `{"$real": "Infinity"}`, reals with a decimal point and the fewest exact digits. Row data that was erased
-  (no vault row) is `{"$erased": true}`; a vault row that doesn't match its hash is an error.
+  (with a matching ERASE entry) is `{"$erased": true}`. An unexplained missing or mismatched vault payload is an error.
 - **Column names at the time of the change.** An entry's values follow the column list of the
   triggers that logged it. Whenever triggers are made, the extension records that list (and the
   key's column positions) in `_ledger_columns`, keyed by table and the seq it applies from.
@@ -366,8 +387,8 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 | 9 | `ledger_changes`, `ledger_history` | 4 | Done (`src/query.c`); open issues Q1–Q11 in ISSUES.md |
 | 10 | `ledger_diff`, `ledger_as_of` | 9 | |
 | 11 | `ledger_changeset` | 10 | Checked against SQLite's session extension in a test-only build |
-| 12 | `ledger_erase` | 7, 8 | |
-| 13 | Checkpoints: `VACUUM INTO` snapshot + logged state hash; speeds up as_of, check, long rewinds | 7–10 | |
+| 12 | `ledger_erase` | 7, 8 | Implemented with vault checks and rewind refusal |
+| 13 | Checkpoints: verified `VACUUM INTO` snapshot and replay baseline for `ledger_check` | 7, 8 | Implemented |
 | 14 | Benchmarks (per row, per transaction, both modes), release files, docs | all | v0.1 |
 
 ## Decisions log

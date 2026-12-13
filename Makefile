@@ -33,7 +33,7 @@ LIB := build/ledger.$(EXT)
 TEST_LIB := build/ledger_test.$(EXT)
 FMT := $(SRC) $(wildcard src/*.h) $(wildcard test/*.c)
 QCBOR_SRC := $(wildcard vendor/qcbor/src/*.c)
-TESTS := build/test_load build/test_sha256 build/test_cbor build/test_mmr build/test_codec build/test_sql build/test_store
+TESTS := build/test_load build/test_sha256 build/test_cbor build/test_mmr build/test_codec build/test_sql build/test_store build/test_checkpoint
 
 .PHONY: all test sanitize fuzz wasm wasm-test format format-check lint clean
 
@@ -51,6 +51,9 @@ $(TEST_LIB): $(SRC) $(VENDOR_SRC) $(HDR) | build
 		$(SQLITE_CFLAGS) -o $@ $(SRC) $(VENDOR_SRC)
 
 build/test_sql: test/test_sql.c | build
+	$(CC) $(STD) $(WARN) $(CFLAGS) $(SQLITE_CFLAGS) -o $@ $< $(SQLITE_LIBS)
+
+build/test_checkpoint: test/test_checkpoint.c | build
 	$(CC) $(STD) $(WARN) $(CFLAGS) $(SQLITE_CFLAGS) -o $@ $< $(SQLITE_LIBS)
 
 build/test_store: test/test_store.c src/mmr.c src/mmr.h vendor/sha-2/sha-256.c | build
@@ -79,6 +82,8 @@ test: $(LIB) $(TEST_LIB) $(TESTS)
 	./build/test_load build/ledger
 	./build/test_sql build/ledger_test test/sql/*.sql
 	./build/test_store build/ledger_test
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		./build/test_checkpoint build/ledger "$$tmp/checkpoint.sqlite"
 
 # Tests under AddressSanitizer + UndefinedBehaviorSanitizer.
 SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer

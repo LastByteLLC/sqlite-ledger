@@ -281,7 +281,7 @@ static int matches(const qcur *c, const ledger_row *r, const int *idx, int nidx)
     int old = 1, now = 1;
     for (int k = 0; k < r->nkey; k++) {
         old = old && codec_same(&r->key[k], &c->wantv[k]);
-        const codec_value *v = &r->key[k];
+        const codec_value *v = r->new_key ? &r->new_key[k] : &r->key[k];
         for (int j = 0; r->op == LEDGER_UPDATE && j < nidx && c->nkey == r->nkey; j++)
             if (idx[j] == c->kit[k + 1].v.i && r->b)
                 v = &r->b[j];
@@ -294,7 +294,16 @@ static int matches(const qcur *c, const ledger_row *r, const int *idx, int nidx)
 static int row_change(qcur *c, sqlite3_int64 seq, size_t n, int *rc) {
     ledger_row r;
     int why = ledger_parse_row(&c->g, seq, c->g.it, n, &r);
-    if (why != LEDGER_ROW_OK && why != LEDGER_ROW_NO_VAULT) {
+    int erased = 0;
+    if (why == LEDGER_ROW_NO_VAULT) {
+        *rc = recovery_has_erase(c->g.L, seq, &r, &erased);
+        if (*rc != SQLITE_OK) {
+            ledger_row_free(&r);
+            *rc = fail(c, *rc, sqlite3_mprintf("ledger: could not read ERASE records"));
+            return 0;
+        }
+    }
+    if (why != LEDGER_ROW_OK && !erased) {
         ledger_row_free(&r);
         *rc = fail(c, SQLITE_CORRUPT,
                    sqlite3_mprintf("ledger: entry %lld is damaged; run ledger_check()", seq));
@@ -312,21 +321,22 @@ static int row_change(qcur *c, sqlite3_int64 seq, size_t n, int *rc) {
              nidx < r.na && i < bits; i++)
             if (ledger_mask_bit(&r.mask, i))
                 idx[nidx++] = i;
-    int keep = !c->history || matches(c, &r, idx, nidx);
+    int keep = !c->history || matches(c, &r, idx, nidx) ||
+               (c->indexed && erased && r.op == LEDGER_UPDATE && !r.new_key);
     if (keep) {
         static const char *ops[] = {"", "insert", "update", "delete"};
-        static const char erased[] = "{\"$erased\":true}";
+        static const char erased_json[] = "{\"$erased\":true}";
         sqlite3_str *s = sqlite3_str_new(NULL);
         json_array(s, r.key, r.nkey);
         c->key = sqlite3_str_finish(s);
         c->op = ops[r.op];
         c->tbl = table_name(c, r.tbl);
         if (r.op != LEDGER_INSERT)
-            c->old = why ? sqlite3_mprintf("%s", erased)
+            c->old = why ? sqlite3_mprintf("%s", erased_json)
                          : json_row(c, r.op == LEDGER_UPDATE ? idx : NULL, r.a, r.na,
                                     r.op == LEDGER_DELETE);
         if (r.op != LEDGER_DELETE)
-            c->new_ = why ? sqlite3_mprintf("%s", erased)
+            c->new_ = why ? sqlite3_mprintf("%s", erased_json)
                           : json_row(c, r.op == LEDGER_UPDATE ? idx : NULL, r.b, r.nb,
                                      r.op == LEDGER_INSERT);
     }
@@ -392,9 +402,9 @@ static int q_next(sqlite3_vtab_cursor *cur) {
         }
         if (c->history)
             continue;
-        static const char *ops[] = {"",      "",        "",       "", "schema",
-                                    "track", "untrack", "rewind", "", "erase"};
-        c->op = type >= 4 && type <= 9 && *ops[type] ? ops[type] : "unknown";
+        static const char *ops[] = {"",        "",       "", "",      "schema",    "track",
+                                    "untrack", "rewind", "", "erase", "checkpoint"};
+        c->op = type >= 4 && type <= LEDGER_CHECKPOINT && *ops[type] ? ops[type] : "unknown";
         if ((type == LEDGER_TRACK || type == LEDGER_UNTRACK || type == LEDGER_ERASE) &&
             it[2].kind == CI_VALUE && it[2].v.type == CV_INT)
             c->tbl = table_name(c, it[2].v.i);

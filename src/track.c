@@ -106,8 +106,13 @@ static int log_row(ledger *L, sqlite3_int64 tbl, int op, const codec_value *key,
         sha_256_write(&h, payload, plen);
         sha_256_close(&h);
     }
-    n = codec_row(op, tbl, key, nkey, old_row, new_row, ncols, L->erasable ? commit : NULL, NULL,
-                  0);
+    int moved = 0;
+    for (size_t i = 0; new_key && i < nkey; i++)
+        if (!codec_same(&key[i], &new_key[i]))
+            moved = 1;
+    const codec_value *after = L->erasable && moved ? new_key : NULL;
+    n = codec_row_keys(op, tbl, key, nkey, old_row, new_row, ncols, L->erasable ? commit : NULL,
+                       after, NULL, 0);
     if (n == 0) {
         sqlite3_free(payload);
         return failf(err, SQLITE_ERROR, "can't encode a row");
@@ -117,8 +122,8 @@ static int log_row(ledger *L, sqlite3_int64 tbl, int op, const codec_value *key,
         sqlite3_free(payload);
         return SQLITE_NOMEM;
     }
-    if (codec_row(op, tbl, key, nkey, old_row, new_row, ncols, L->erasable ? commit : NULL, entry,
-                  n) != n) {
+    if (codec_row_keys(op, tbl, key, nkey, old_row, new_row, ncols, L->erasable ? commit : NULL,
+                       after, entry, n) != n) {
         sqlite3_free(payload);
         sqlite3_free(entry);
         return failf(err, SQLITE_ERROR, "can't encode a row");
@@ -136,10 +141,6 @@ static int log_row(ledger *L, sqlite3_int64 tbl, int op, const codec_value *key,
     }
     if (rc == SQLITE_OK && L->row_index) {
         rc = index_key(L, tbl, key, nkey, seq);
-        int moved = 0;
-        for (size_t i = 0; new_key && i < nkey; i++)
-            if (!codec_same(&key[i], &new_key[i]))
-                moved = 1;
         if (rc == SQLITE_OK && moved) /* a primary-key change: findable under both keys */
             rc = index_key(L, tbl, new_key, nkey, seq);
     }

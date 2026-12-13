@@ -111,6 +111,7 @@ typedef struct {
     int64_t size;         /* REWIND: tbl holds target_seq, sql the reason */
     const uint8_t *peaks; /* REWIND */
     size_t npeaks;
+    const codec_value *new_key;
 } args;
 
 typedef void (*emit_fn)(QCBOREncodeContext *, const args *);
@@ -174,6 +175,11 @@ static void emit_row(QCBOREncodeContext *e, const args *a) {
         QCBOREncode_AddBytes(e, ubc(a->commit, 32));
     else
         emit_payload(e, a);
+    if (a->new_key) {
+        args key = *a;
+        key.key = a->new_key;
+        emit_key(e, &key);
+    }
     QCBOREncode_CloseArray(e);
 }
 
@@ -207,9 +213,9 @@ size_t codec_payload(int type, const codec_value *old_row, const codec_value *ne
     return n;
 }
 
-size_t codec_row(int type, int64_t tbl, const codec_value *key, size_t nkey,
-                 const codec_value *old_row, const codec_value *new_row, size_t ncols,
-                 const uint8_t *commit, uint8_t *buf, size_t cap) {
+size_t codec_row_keys(int type, int64_t tbl, const codec_value *key, size_t nkey,
+                      const codec_value *old_row, const codec_value *new_row, size_t ncols,
+                      const uint8_t *commit, const codec_value *new_key, uint8_t *buf, size_t cap) {
     if (type < 1 || type > 3)
         return 0;
     args a = {.type = type,
@@ -219,11 +225,18 @@ size_t codec_row(int type, int64_t tbl, const codec_value *key, size_t nkey,
               .old_row = old_row,
               .new_row = new_row,
               .ncols = ncols,
-              .commit = commit};
+              .commit = commit,
+              .new_key = new_key};
     uint8_t *m;
     size_t n = make_mask(&a, &m) > 0 ? encode(emit_row, &a, buf, cap) : 0;
     free(m);
     return n;
+}
+
+size_t codec_row(int type, int64_t tbl, const codec_value *key, size_t nkey,
+                 const codec_value *old_row, const codec_value *new_row, size_t ncols,
+                 const uint8_t *commit, uint8_t *buf, size_t cap) {
+    return codec_row_keys(type, tbl, key, nkey, old_row, new_row, ncols, commit, NULL, buf, cap);
 }
 
 static void emit_key(QCBOREncodeContext *e, const args *a) {
@@ -307,6 +320,36 @@ size_t codec_rewind(int64_t target_seq, int64_t size, const uint8_t *peaks, size
                     const char *reason, uint8_t *buf, size_t cap) {
     args a = {.tbl = target_seq, .size = size, .peaks = peaks, .npeaks = npeaks, .sql = reason};
     return encode(emit_rewind, &a, buf, cap);
+}
+
+static void emit_erase(QCBOREncodeContext *e, const args *a) {
+    QCBOREncode_OpenArray(e);
+    QCBOREncode_AddUInt64(e, 9);
+    QCBOREncode_AddInt64(e, a->tbl);
+    emit_key(e, a);
+    add_text_or_null(e, a->sql);
+    QCBOREncode_CloseArray(e);
+}
+
+size_t codec_erase(int64_t tbl, const codec_value *key, size_t nkey, const char *reason,
+                   uint8_t *buf, size_t cap) {
+    args a = {.tbl = tbl, .key = key, .nkey = nkey, .sql = reason};
+    return encode(emit_erase, &a, buf, cap);
+}
+
+static void emit_checkpoint(QCBOREncodeContext *e, const args *a) {
+    QCBOREncode_OpenArray(e);
+    QCBOREncode_AddUInt64(e, 10);
+    QCBOREncode_AddInt64(e, a->size);
+    QCBOREncode_AddBytes(e, ubc(a->peaks, a->npeaks));
+    QCBOREncode_AddBytes(e, ubc(a->commit, 32));
+    QCBOREncode_CloseArray(e);
+}
+
+size_t codec_checkpoint(int64_t leaves, const uint8_t *peaks, size_t len, const uint8_t digest[32],
+                        uint8_t *buf, size_t cap) {
+    args a = {.size = leaves, .peaks = peaks, .npeaks = len, .commit = digest};
+    return encode(emit_checkpoint, &a, buf, cap);
 }
 
 /* ---- Canonical check: decode, re-encode, compare ---- */
@@ -469,6 +512,13 @@ static size_t after_item(const codec_item *it, size_t n, size_t pos) {
     return end;
 }
 
+size_t codec_field(const codec_item *it, size_t n, size_t field) {
+    for (size_t pos = 1; pos < n; pos = after_item(it, n, pos))
+        if (field-- == 0)
+            return pos;
+    return n;
+}
+
 static int value_type(const codec_item *it, int type) {
     return it->kind == CI_VALUE && it->v.type == type;
 }
@@ -484,6 +534,15 @@ static int list_values(const codec_item *it, size_t n, size_t pos) {
         return 0;
     for (size_t k = 1; k <= it[pos].count; k++)
         if (it[pos + k].kind != CI_VALUE || it[pos + k].depth != it[pos].depth + 1)
+            return 0;
+    return 1;
+}
+
+int codec_key_items(const codec_item *it, size_t n, size_t pos) {
+    if (pos >= n || !list_values(it, n, pos) || !it[pos].count)
+        return 0;
+    for (size_t i = 1; i <= it[pos].count; i++)
+        if (value_type(it + pos + i, CV_NULL))
             return 0;
     return 1;
 }
@@ -536,7 +595,7 @@ static size_t mask_count(const codec_item *it) {
 
 static int change_fields(const codec_item *it, size_t n, int op, const size_t *f,
                          size_t *commitment) {
-    if (!list_values(it, n, f[2]) || !it[f[2]].count)
+    if (!codec_key_items(it, n, f[2]))
         return 0;
     if (op == 9)
         return text_or_null(it + f[3]);
@@ -544,6 +603,11 @@ static int change_fields(const codec_item *it, size_t n, int op, const size_t *f
         return 0;
     size_t p = f[op == 2 ? 4 : 3];
     if (value_type(it + p, CV_BLOB) && it[p].v.n == 32) {
+        if (op == 2 && it[0].count > 5) {
+            size_t to = after_item(it, n, p);
+            if (!codec_key_items(it, n, to) || it[to].count != it[f[2]].count)
+                return 0;
+        }
         *commitment = p;
         return 1;
     }
@@ -557,9 +621,9 @@ static int change_fields(const codec_item *it, size_t n, int op, const size_t *f
 }
 
 int codec_entry_shape(const codec_item *it, size_t n, size_t *commitment) {
-    static const unsigned char required[] = {3, 4, 5, 4, 3, 4, 2, 5, 2, 4};
+    static const unsigned char required[] = {3, 4, 5, 4, 3, 4, 2, 5, 2, 4, 4};
     *commitment = SIZE_MAX;
-    if (n < 2 || it[0].kind != CI_ARRAY || !nonnegative(it + 1) || it[1].v.i > 9)
+    if (n < 2 || it[0].kind != CI_ARRAY || !nonnegative(it + 1) || it[1].v.i > 10)
         return 0;
     int op = (int)it[1].v.i;
     size_t f[5] = {1};
@@ -583,6 +647,9 @@ int codec_entry_shape(const codec_item *it, size_t n, size_t *commitment) {
                it[f[3]].v.n % 32 == 0 && text_or_null(it + f[4]);
     case 8:
         return value_type(a, CV_INT);
+    case 10:
+        return nonnegative(a) && a->v.i > 0 && value_type(it + f[2], CV_BLOB) && it[f[2]].v.n &&
+               it[f[2]].v.n % 32 == 0 && value_type(it + f[3], CV_BLOB) && it[f[3]].v.n == 32;
     default:
         return nonnegative(a) && change_fields(it, n, op, f, commitment);
     }

@@ -27,6 +27,9 @@ typedef struct {
     sqlite3 *s; /* scratch */
     int problems, replaying, row_index;
     ledger_log g;
+    sqlite3 *snapshot;
+    sqlite3_int64 prefix;
+    size_t erasures;
 } chk;
 
 /* Copies n bytes into *buf, grown as needed. NULL if out of memory. */
@@ -156,7 +159,11 @@ void ledger_row_free(ledger_row *r) {
     sqlite3_free(r->key);
     sqlite3_free(r->a);
     sqlite3_free(r->b);
-    r->key = r->a = r->b = NULL;
+    sqlite3_free(r->new_key);
+    sqlite3_free(r->old_blob);
+    sqlite3_free(r->new_blob);
+    r->key = r->a = r->b = r->new_key = NULL;
+    r->old_blob = r->new_blob = NULL;
 }
 
 int ledger_mask_bit(const codec_item *m, int i) {
@@ -203,17 +210,109 @@ static int payload(int op, const codec_item *it, size_t n, size_t i, rowent *r) 
     return v != NULL;
 }
 
+static int collect_erasures(chk *c, sqlite3_int64 after) {
+    sqlite3_stmt *read = NULL, *put = NULL;
+    int rc = sqlite3_prepare_v2(c->L->db,
+                                "SELECT seq,entry FROM main._ledger "
+                                "WHERE seq>?1 AND substr(entry,1,2)=x'8409'",
+                                -1, &read, NULL);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_bind_int64(read, 1, after);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_prepare_v2(c->s, "INSERT INTO chk.erasures VALUES(?1,?2,?3)", -1, &put, NULL);
+    while (rc == SQLITE_OK) {
+        int step = sqlite3_step(read);
+        if (step != SQLITE_ROW) {
+            rc = step == SQLITE_DONE ? SQLITE_OK : step;
+            break;
+        }
+        size_t n = decode(sqlite3_column_blob(read, 1), sqlite3_column_bytes(read, 1), &c->g.it,
+                          &c->g.cap),
+               unused;
+        const codec_item *e = c->g.it;
+        if (!codec_entry_shape(e, n, &unused))
+            continue; /* reported by the main log pass */
+        codec_value *key = vals(e, 3, (int)e[3].count);
+        uint8_t *blob = NULL;
+        size_t len = 0;
+        rc = key ? recovery_key_blob(key, e[3].count, &blob, &len) : SQLITE_NOMEM;
+        if (rc == SQLITE_OK) {
+            sqlite3_bind_int64(put, 1, e[2].v.i);
+            rc = sqlite3_bind_blob64(put, 2, blob, len, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(put, 3, sqlite3_column_int64(read, 0));
+            if (rc == SQLITE_OK && sqlite3_step(put) != SQLITE_DONE)
+                rc = sqlite3_errcode(c->s);
+            sqlite3_reset(put);
+            c->erasures++;
+        }
+        sqlite3_free(blob);
+        sqlite3_free(key);
+    }
+    sqlite3_finalize(read);
+    sqlite3_finalize(put);
+    return rc;
+}
+
+/* An old-format UPDATE can have a second key in the index, which predates the
+ * committed new-key field. It is used only for compatibility with such logs. */
+static void legacy_new_key(chk *c, sqlite3_int64 seq, rowent *r) {
+    sqlite3_stmt *st = NULL;
+    if (!c->row_index || sqlite3_prepare_v2(c->L->db,
+                                            "SELECT key FROM main._ledger_rowidx "
+                                            "WHERE tbl=?1 AND seq=?2 AND key IS NOT ?3",
+                                            -1, &st, NULL) != SQLITE_OK)
+        return;
+    sqlite3_bind_int64(st, 1, r->tbl);
+    sqlite3_bind_int64(st, 2, seq);
+    sqlite3_bind_blob64(st, 3, r->old_blob, r->old_len, SQLITE_STATIC);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        int len = sqlite3_column_bytes(st, 0);
+        const void *p = sqlite3_column_blob(st, 0);
+        uint8_t *blob = len > 0 ? sqlite3_malloc64((size_t)len) : NULL;
+        if (blob) {
+            memcpy(blob, p, (size_t)len);
+            r->new_blob = blob;
+            r->new_len = (size_t)len;
+        }
+    }
+    sqlite3_finalize(st);
+}
+
+static int covered(chk *c, sqlite3_int64 seq, const rowent *r) {
+    sqlite3_stmt *st = NULL;
+    int found = 0;
+    if (c->erasures && sqlite3_prepare_v2(c->s,
+                                          "SELECT 1 FROM chk.erasures "
+                                          "WHERE tbl=?1 AND seq>?2 AND (key=?3 OR key=?4) LIMIT 1",
+                                          -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, r->tbl);
+        sqlite3_bind_int64(st, 2, seq);
+        sqlite3_bind_blob64(st, 3, r->old_blob, r->old_len, SQLITE_STATIC);
+        if (r->new_blob)
+            sqlite3_bind_blob64(st, 4, r->new_blob, r->new_len, SQLITE_STATIC);
+        found = sqlite3_step(st) == SQLITE_ROW;
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
 /* Parses a row-change entry. In an erasable ledger, P comes from the vault, checked against the
  * entry's hash. */
 int ledger_parse_row(ledger_log *g, sqlite3_int64 seq, const codec_item *it, size_t n,
                      ledger_row *r) {
     memset(r, 0, sizeof *r);
+    if (n < 4 || it[1].kind != CI_VALUE || it[1].v.type != CV_INT || it[1].v.i < LEDGER_INSERT ||
+        it[1].v.i > LEDGER_DELETE)
+        return LEDGER_ROW_MALFORMED;
     r->op = (int)it[1].v.i;
     r->nkey = flat(it, n, 3);
-    if (it[0].count != (r->op == LEDGER_UPDATE ? 5u : 4u) || !int_at(it, n, 2, &r->tbl) ||
-        r->nkey < 1)
+    if ((it[0].count != (r->op == LEDGER_UPDATE ? 5u : 4u) &&
+         !(g->erasable && r->op == LEDGER_UPDATE && it[0].count == 6)) ||
+        !int_at(it, n, 2, &r->tbl) || r->nkey < 1)
         goto bad;
     r->key = vals(it, 3, r->nkey);
+    if (!r->key)
+        goto bad;
     size_t i = next(it, n, 3);
     if (r->op == LEDGER_UPDATE) {
         if (i >= n || it[i].depth != 1 ||
@@ -228,8 +327,21 @@ int ledger_parse_row(ledger_log *g, sqlite3_int64 seq, const codec_item *it, siz
             goto bad;
         return LEDGER_ROW_OK;
     }
-    if (i + 1 != n || it[i].kind != CI_VALUE || it[i].v.type != CV_BLOB || it[i].v.n != 32)
+    if (i >= n || it[i].kind != CI_VALUE || it[i].v.type != CV_BLOB || it[i].v.n != 32 ||
+        recovery_key_blob(r->key, (size_t)r->nkey, &r->old_blob, &r->old_len) != SQLITE_OK)
         goto bad;
+    if (it[0].count == 6) {
+        size_t pos = i + 1;
+        if (!codec_key_items(it, n, pos) || it[pos].count != (size_t)r->nkey ||
+            next(it, n, pos) != n)
+            goto bad;
+        r->new_key = vals(it, pos, r->nkey);
+        if (!r->new_key ||
+            recovery_key_blob(r->new_key, (size_t)r->nkey, &r->new_blob, &r->new_len) != SQLITE_OK)
+            goto bad;
+    } else if (i + 1 != n) {
+        goto bad;
+    }
     int why = LEDGER_ROW_NO_VAULT;
     sqlite3_reset(g->vault);
     sqlite3_bind_int64(g->vault, 1, seq);
@@ -265,11 +377,21 @@ bad:
 static int parse_row(chk *c, sqlite3_int64 seq, const codec_item *it, size_t n, rowent *r) {
     static const char *names[] = {"", "INSERT", "UPDATE", "DELETE"};
     int op = (int)it[1].v.i, why = ledger_parse_row(&c->g, seq, it, n, r);
-    if (why != LEDGER_ROW_OK)
-        ledger_row_free(r);
-    if (why == LEDGER_ROW_OK || c->replaying)
-        return why == LEDGER_ROW_OK;
-    /* ponytail: no ERASE yet (step 12); a missing vault row is always a problem */
+    if (why == LEDGER_ROW_OK || why == LEDGER_ROW_NO_VAULT) {
+        if (c->erasures && r->op == LEDGER_UPDATE && !r->new_blob)
+            legacy_new_key(c, seq, r);
+        r->erased = covered(c, seq, r);
+        if (r->erased) {
+            if (!c->replaying && why == LEDGER_ROW_OK)
+                problem(c, "vault", seq, "the vault still has a row covered by ERASE");
+            return 1;
+        }
+        if (why == LEDGER_ROW_OK)
+            return 1;
+    }
+    ledger_row_free(r);
+    if (c->replaying)
+        return 0;
     if (why == LEDGER_ROW_NO_VAULT)
         problem(c, "vault", seq, "the vault has no row for this change");
     else if (why == LEDGER_ROW_BAD_HASH)
@@ -393,13 +515,13 @@ static void track_entry(chk *c, sqlite3_int64 seq, const codec_item *it, size_t 
     sqlite3_free(sql);
 }
 
-static int tracked(chk *c, sqlite3_int64 tbl) {
+static int known_table(chk *c, sqlite3_int64 tbl, int active_only) {
     sqlite3_stmt *st;
     int yes = 0;
     if (sqlite3_prepare_v2(c->s, "SELECT active FROM chk.tables WHERE tbl = ?1", -1, &st, NULL) ==
         SQLITE_OK) {
         sqlite3_bind_int64(st, 1, tbl);
-        yes = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0);
+        yes = sqlite3_step(st) == SQLITE_ROW && (!active_only || sqlite3_column_int(st, 0));
         sqlite3_finalize(st);
     }
     return yes;
@@ -460,7 +582,7 @@ static sqlite3_int64 pass_log(chk *c) {
         case LEDGER_UPDATE:
         case LEDGER_DELETE:
             if (parse_row(c, seq, it, n, &r)) {
-                if (!tracked(c, r.tbl))
+                if (!known_table(c, r.tbl, 1))
                     problem(c, "entry", seq, "a change to table %lld, which isn't tracked", r.tbl);
                 ledger_row_free(&r);
             }
@@ -479,8 +601,26 @@ static sqlite3_int64 pass_log(chk *c) {
         case LEDGER_REWIND:
             rewind_entry(c, seq, it, n);
             break;
-        case LEDGER_ERASE: /* ponytail: checked once erase (step 12) exists */
+        case LEDGER_ERASE: {
+            size_t unused;
+            if (!c->g.erasable || !codec_entry_shape(it, n, &unused) ||
+                !known_table(c, it[2].v.i, 0))
+                problem(c, "entry", seq, "invalid ERASE entry");
             break;
+        }
+        case LEDGER_CHECKPOINT: {
+            size_t unused;
+            uint8_t peaks[MMR_MAX * MMR_HASH];
+            if (c->g.erasable || !codec_entry_shape(it, n, &unused) || it[2].v.i > seq) {
+                problem(c, "entry", seq, "invalid CHECKPOINT entry");
+            } else {
+                int np = ledger_accumulator(c->L, it[2].v.i, peaks);
+                if (np <= 0 || it[3].v.n != (size_t)np * MMR_HASH ||
+                    memcmp(peaks, it[3].v.p, it[3].v.n))
+                    problem(c, "entry", seq, "CHECKPOINT peaks do not match its ledger prefix");
+            }
+            break;
+        }
         default:
             problem(c, "entry", seq, "%s",
                     type == LEDGER_INIT ? "INIT after entry 0" : "unknown entry type");
@@ -641,12 +781,91 @@ static int run_change(sqlite3 *db, const char *sql, const codec_value *a, int na
     return rc == SQLITE_DONE ? SQLITE_OK : rc;
 }
 
+/* Erasure removes values, not the evidence that a key was inserted, moved or
+ * deleted. Keep those keys separately instead of inventing values for constraints. */
+static int unknown_key(chk *c, const char *sql, const uint8_t *key, size_t n, int *found) {
+    sqlite3_stmt *st = NULL;
+    int rc = sqlite3_prepare_v2(c->s, sql, -1, &st, NULL);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_bind_blob64(st, 1, key, n, SQLITE_STATIC);
+    if (rc == SQLITE_OK) {
+        int step = sqlite3_step(st);
+        if (found)
+            *found = step == SQLITE_ROW;
+        rc = step == SQLITE_ROW || step == SQLITE_DONE ? SQLITE_OK : step;
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
+static int apply_erasure(chk *c, const ledger_table *t, const rowent *r, sqlite3_int64 seq) {
+    if (!r->old_blob)
+        return 0;
+    int unknown = 0;
+    int rc =
+        unknown_key(c, "SELECT 1 FROM chk.unknown WHERE k=?1", r->old_blob, r->old_len, &unknown);
+    if (rc != SQLITE_OK)
+        goto done;
+    if (!r->erased && !unknown)
+        return 0;
+    if (r->op == LEDGER_INSERT) {
+        if (unknown || row_is(c, t, r, NULL, NULL, 0) >= 0)
+            problem(c, "table", seq, "the INSERT's key already exists");
+    } else if (unknown) {
+        rc = unknown_key(c, "DELETE FROM chk.unknown WHERE k=?1", r->old_blob, r->old_len, NULL);
+    } else {
+        sqlite3_str *s = sqlite3_str_new(c->s);
+        sqlite3_str_appendf(s, "DELETE FROM main.\"%w\"", t->name);
+        where_key(s, t, 1);
+        char *sql = sqlite3_str_finish(s);
+        rc = run_change(c->s, sql, r->key, r->nkey, NULL, 0);
+        if (rc == SQLITE_OK && sqlite3_changes(c->s) != 1)
+            problem(c, "table", seq, "the change's key is missing");
+        sqlite3_free(sql);
+    }
+    if (rc == SQLITE_OK && r->op != LEDGER_DELETE) {
+        const uint8_t *key = r->new_blob ? r->new_blob : r->old_blob;
+        size_t len = r->new_blob ? r->new_len : r->old_len;
+        /* An ordinary update with a known payload may move a previously erased row. */
+        uint8_t *derived = NULL;
+        if (r->op == LEDGER_UPDATE && !r->erased && !r->new_blob) {
+            codec_value *values = sqlite3_malloc64((size_t)t->nkey * sizeof *values);
+            if (!values)
+                rc = SQLITE_NOMEM;
+            else {
+                for (int i = 0; i < t->nkey; i++) {
+                    values[i] = r->key[i];
+                    if (ledger_mask_bit(&r->mask, t->key[i])) {
+                        int offset = 0;
+                        for (int k = 0; k < t->key[i]; k++)
+                            offset += ledger_mask_bit(&r->mask, k);
+                        if (offset < r->nb)
+                            values[i] = r->b[offset];
+                    }
+                }
+                rc = recovery_key_blob(values, (size_t)t->nkey, &derived, &len);
+                sqlite3_free(values);
+                key = derived;
+            }
+        }
+        if (rc == SQLITE_OK)
+            rc = unknown_key(c, "INSERT INTO chk.unknown VALUES(?1)", key, len, NULL);
+        sqlite3_free(derived);
+    }
+done:
+    if (rc != SQLITE_OK)
+        problem(c, "table", seq, "can't replay a change to a row with erased values");
+    return 1;
+}
+
 static void apply(chk *c, const ledger_table *t, const rowent *r, sqlite3_int64 seq) {
     if (r->nkey != t->nkey) {
         problem(c, "table", seq, "the key has %d values; %s has %d key columns", r->nkey, t->name,
                 t->nkey);
         return;
     }
+    if (apply_erasure(c, t, r, seq))
+        return;
     int *idx = sqlite3_malloc64(sizeof *idx * (size_t)(t->ncols + 1)), n = 0;
     sqlite3_str *s = sqlite3_str_new(NULL);
     if (!idx)
@@ -873,10 +1092,14 @@ static void compare(chk *c, const ledger_table *replay, const char *name) {
         if (sqlite3_prepare_v2(c->s,
                                "SELECT coalesce((SELECT d FROM chk.want w WHERE w.k = x.k), "
                                "(SELECT d FROM chk.have h WHERE h.k = x.k)), "
-                               "x.k IN (SELECT k FROM chk.want), x.k IN (SELECT k FROM chk.have) "
+                               "x.k IN (SELECT k FROM chk.want UNION SELECT k FROM chk.unknown), "
+                               "x.k IN (SELECT k FROM chk.have) "
                                "FROM (SELECT k FROM (SELECT k, r FROM chk.want EXCEPT "
                                "SELECT k, r FROM chk.have) UNION SELECT k FROM (SELECT k, r FROM "
-                               "chk.have EXCEPT SELECT k, r FROM chk.want)) x ORDER BY x.k",
+                               "chk.have EXCEPT SELECT k, r FROM chk.want) UNION SELECT k FROM "
+                               "chk.unknown WHERE k NOT IN (SELECT k FROM chk.have)) x "
+                               "WHERE x.k NOT IN (SELECT k FROM chk.unknown INTERSECT "
+                               "SELECT k FROM chk.have) ORDER BY x.k",
                                -1, &st, NULL) == SQLITE_OK) {
             while (sqlite3_step(st) == SQLITE_ROW) {
                 int want = sqlite3_column_int(st, 1), have = sqlite3_column_int(st, 2);
@@ -888,9 +1111,65 @@ static void compare(chk *c, const ledger_table *replay, const char *name) {
             sqlite3_finalize(st);
         }
     }
-    sexec(c, "DELETE FROM chk.want; DELETE FROM chk.have");
+    sexec(c, "DELETE FROM chk.want; DELETE FROM chk.have; DELETE FROM chk.unknown");
     sqlite3_free(e);
     table_free(&t);
+}
+
+static int seed_rows(chk *c, const ledger_table *t) {
+    sqlite3_str *query = sqlite3_str_new(c->snapshot);
+    sqlite3_str *insert = sqlite3_str_new(c->s);
+    sqlite3_str_appendall(query, "SELECT ");
+    sqlite3_str_appendf(insert, "INSERT OR ABORT INTO main.\"%w\"(", t->name);
+    for (int i = 0; i < t->ncols; i++) {
+        sqlite3_str_appendf(query, "%s\"%w\"", i ? "," : "", t->cols[i]);
+        sqlite3_str_appendf(insert, "%s\"%w\"", i ? "," : "", t->cols[i]);
+    }
+    sqlite3_str_appendf(query, " FROM main.\"%w\"", t->name);
+    sqlite3_str_appendall(insert, ") VALUES(");
+    for (int i = 0; i < t->ncols; i++)
+        sqlite3_str_appendall(insert, i ? ",?" : "?");
+    sqlite3_str_appendchar(insert, 1, ')');
+    char *sql = sqlite3_str_finish(query), *put = sqlite3_str_finish(insert);
+    sqlite3_stmt *read = NULL, *write = NULL;
+    int rc = sql && put ? sqlite3_prepare_v2(c->snapshot, sql, -1, &read, NULL) : SQLITE_NOMEM;
+    if (rc == SQLITE_OK)
+        rc = sqlite3_prepare_v2(c->s, put, -1, &write, NULL);
+    while (rc == SQLITE_OK) {
+        int step = sqlite3_step(read);
+        if (step != SQLITE_ROW) {
+            rc = step == SQLITE_DONE ? SQLITE_OK : step;
+            break;
+        }
+        for (int i = 0; i < t->ncols && rc == SQLITE_OK; i++)
+            rc = sqlite3_bind_value(write, i + 1, sqlite3_column_value(read, i));
+        if (rc == SQLITE_OK && sqlite3_step(write) != SQLITE_DONE)
+            rc = sqlite3_errcode(c->s);
+        sqlite3_reset(write);
+    }
+    sqlite3_finalize(read);
+    sqlite3_finalize(write);
+    sqlite3_free(sql);
+    sqlite3_free(put);
+    return rc;
+}
+
+static char *snapshot_definition(chk *c, sqlite3_int64 tbl, sqlite3_int64 from) {
+    if (!c->snapshot || from >= c->prefix)
+        return NULL;
+    sqlite3_stmt *st = NULL;
+    char *sql = NULL;
+    if (sqlite3_prepare_v2(c->snapshot,
+                           "SELECT s.sql FROM main._ledger_tables t "
+                           "JOIN main.sqlite_schema s ON s.type='table' AND s.name=t.name "
+                           "WHERE t.tbl=?1 AND t.active",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, tbl);
+        if (sqlite3_step(st) == SQLITE_ROW)
+            sql = sqlite3_mprintf("%s", sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    return sql;
 }
 
 /* Replays table tbl from its TRACK entry. Returns at an UNTRACK or a drop. */
@@ -900,7 +1179,11 @@ static void replay(chk *c, sqlite3_int64 tbl, const char *name_now, sqlite3_int6
     char *e = NULL;
     memset(&t, 0, sizeof t);
     sqlite3_stmt *st = NULL;
-    if (replay_create(c, create_sql) != SQLITE_OK) {
+    char *baseline = snapshot_definition(c, tbl, from);
+    int seeded = baseline != NULL;
+    int rc = replay_create(c, seeded ? baseline : create_sql);
+    sqlite3_free(baseline);
+    if (rc != SQLITE_OK) {
         problem(c, "table", from, "can't replay %s: %s", name_now, sqlite3_errmsg(c->s));
         return;
     }
@@ -913,6 +1196,13 @@ static void replay(chk *c, sqlite3_int64 tbl, const char *name_now, sqlite3_int6
         sqlite3_finalize(q);
     }
     int ok = made && table_describe(c->s, made, &t, &e) == SQLITE_OK;
+    if (ok && seeded) {
+        from = c->prefix - 1;
+        if (seed_rows(c, &t) != SQLITE_OK) {
+            problem(c, "table", from, "can't seed %s from the checkpoint", t.name);
+            ok = 0;
+        }
+    }
     sqlite3_free(made);
     sqlite3_free(e);
     if (ok && sqlite3_prepare_v2(c->L->db,
@@ -969,6 +1259,7 @@ static void replay(chk *c, sqlite3_int64 tbl, const char *name_now, sqlite3_int6
         sqlite3_free(drop);
     }
     table_free(&t);
+    sexec(c, "DELETE FROM chk.unknown");
 }
 
 static void pass_tables(chk *c) {
@@ -1071,22 +1362,19 @@ static void pass_schema(chk *c) {
     }
 }
 
-static void fn_check(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
-    (void)argc;
-    (void)argv;
-    ledger *L = sqlite3_user_data(ctx);
-    char *err = NULL;
+int ledger_check_db(ledger *L, sqlite3 *snapshot, sqlite3_int64 prefix, char **json, char **err) {
+    *json = NULL;
     sqlite3_int64 count;
     /* Confirm the ledger exists without changing the writer's cached configuration. */
-    int rc = ledger_leaves(L, &count, &err);
-    if (rc != SQLITE_OK) {
-        ledger_result_error(ctx, rc, err);
-        return;
-    }
+    int rc = ledger_leaves(L, &count, err);
+    if (rc != SQLITE_OK)
+        return rc;
     chk c;
     memset(&c, 0, sizeof c);
     c.L = L;
     ledger_log_open(&c.g, L, 0); /* erasable comes from INIT */
+    c.snapshot = snapshot;
+    c.prefix = prefix;
     rc = sqlite3_open(":memory:", &c.s);
     if (rc == SQLITE_OK)
         rc = sqlite3_set_authorizer(c.s, NULL,
@@ -1103,7 +1391,12 @@ static void fn_check(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
                       "CREATE TABLE chk.logged_schema(type TEXT, name TEXT, sql TEXT, seq INTEGER, "
                       "PRIMARY KEY(type,name)) WITHOUT ROWID;"
                       "CREATE TABLE chk.want(k BLOB PRIMARY KEY, r BLOB, d TEXT);"
-                      "CREATE TABLE chk.have(k BLOB PRIMARY KEY, r BLOB, d TEXT);");
+                      "CREATE TABLE chk.have(k BLOB PRIMARY KEY, r BLOB, d TEXT);"
+                      "CREATE TABLE chk.unknown(k BLOB PRIMARY KEY) WITHOUT ROWID;"
+                      "CREATE TABLE chk.erasures(tbl INTEGER, key BLOB, seq INTEGER, "
+                      "PRIMARY KEY(tbl,key,seq)) WITHOUT ROWID;");
+    if (rc == SQLITE_OK)
+        rc = collect_erasures(&c, -1);
     if (rc == SQLITE_OK) {
         sqlite3_int64 leaves = pass_log(&c);
         if (leaves == 0)
@@ -1126,18 +1419,44 @@ static void fn_check(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
                                 "rowid)",
                                 -1, &st, NULL);
         if (rc == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
-            sqlite3_result_text(ctx, (const char *)sqlite3_column_text(st, 0), -1,
-                                SQLITE_TRANSIENT);
+            *json = sqlite3_mprintf("%s", sqlite3_column_text(st, 0));
         else
             rc = SQLITE_ERROR;
         sqlite3_finalize(st);
     }
-    if (rc != SQLITE_OK)
-        ledger_result_error(ctx, rc,
-                            sqlite3_mprintf("ledger: check failed: %s",
-                                            c.s ? sqlite3_errmsg(c.s) : "out of memory"));
+    if (rc == SQLITE_OK && !*json)
+        rc = SQLITE_NOMEM;
+    if (rc != SQLITE_OK && !*err)
+        *err = sqlite3_mprintf("ledger: check failed: %s",
+                               c.s ? sqlite3_errmsg(c.s) : "out of memory");
     ledger_log_close(&c.g);
     sqlite3_close(c.s);
+    return rc;
+}
+
+static void fn_check(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    ledger *L = sqlite3_user_data(ctx);
+    sqlite3 *snapshot = NULL;
+    sqlite3_int64 prefix = 0;
+    char *err = NULL, *json = NULL;
+    int rc = SQLITE_OK;
+    if (argc) {
+        const char *path = (const char *)sqlite3_value_text(argv[0]);
+        if (path && strlen(path) != (size_t)sqlite3_value_bytes(argv[0]))
+            path = NULL;
+        rc = checkpoint_open(L, path, &snapshot, &prefix, &err);
+        if (rc == SQLITE_OK && !prefix) {
+            rc = SQLITE_MISMATCH;
+            err = sqlite3_mprintf("ledger: checkpoint does not match a receipt");
+        }
+    }
+    if (rc == SQLITE_OK)
+        rc = ledger_check_db(L, snapshot, prefix, &json, &err);
+    sqlite3_close(snapshot);
+    if (rc == SQLITE_OK)
+        sqlite3_result_text(ctx, json, -1, sqlite3_free);
+    else
+        ledger_result_error(ctx, rc, err);
 }
 
 /* ---- ledger_rewind(seq, reason) (DESIGN.md, "Rewind") ---- */
@@ -1240,6 +1559,24 @@ static int describe_tbl(ledger *L, sqlite3_int64 tbl, ledger_table *t, char **er
     }
     int rc = name ? table_describe(L->db, name, t, err)
                   : rfail(err, SQLITE_CORRUPT, "table %lld isn't tracked; run ledger_check()", tbl);
+    if (rc == SQLITE_OK) {
+        sqlite3_stmt *temp = NULL;
+        rc = sqlite3_prepare_v2(L->db,
+                                "SELECT 1 FROM temp.sqlite_schema "
+                                "WHERE type='trigger' AND tbl_name=?1 COLLATE NOCASE LIMIT 1",
+                                -1, &temp, NULL);
+        if (rc == SQLITE_OK)
+            rc = sqlite3_bind_text(temp, 1, name, -1, SQLITE_STATIC);
+        if (rc == SQLITE_OK) {
+            int step = sqlite3_step(temp);
+            rc = step == SQLITE_ROW
+                     ? rfail(err, SQLITE_MISUSE,
+                             "can't rewind a table with TEMP triggers on this connection: %s", name)
+                 : step == SQLITE_DONE ? SQLITE_OK
+                                       : step;
+        }
+        sqlite3_finalize(temp);
+    }
     sqlite3_free(name);
     return rc;
 }
@@ -1281,6 +1618,13 @@ static int rewind_log(chk *c, sqlite3_int64 target, const char *reason, sqlite3_
         case LEDGER_REWIND: /* its row changes are undone like any others */
         case LEDGER_ERASE:  /* the erased changes themselves can't be undone */
             break;
+        case LEDGER_CHECKPOINT: {
+            size_t unused;
+            if (!codec_entry_shape(c->g.it, n, &unused))
+                rc = rfail(err, SQLITE_CORRUPT,
+                           "entry %lld is an invalid checkpoint; run ledger_check()", seq);
+            break;
+        }
         case LEDGER_INSERT:
         case LEDGER_UPDATE:
         case LEDGER_DELETE:
@@ -1290,6 +1634,12 @@ static int rewind_log(chk *c, sqlite3_int64 target, const char *reason, sqlite3_
                                ? "can't undo entry %lld: its row data was erased or is "
                                  "damaged (run ledger_check())"
                                : "can't undo entry %lld: it is damaged; run ledger_check()",
+                           seq);
+                break;
+            }
+            if (r.erased) {
+                ledger_row_free(&r);
+                rc = rfail(err, SQLITE_CORRUPT, "can't undo entry %lld: its row data was erased",
                            seq);
                 break;
             }
@@ -1354,6 +1704,16 @@ static void fn_rewind(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     c.L = L;
     c.replaying = 1; /* parse_row reports nothing */
     rc = ledger_log_open(&c.g, L, L->erasable);
+    if (rc == SQLITE_OK && c.g.erasable)
+        rc = sqlite3_open(":memory:", &c.s);
+    if (rc == SQLITE_OK && c.g.erasable)
+        rc = sqlite3_set_authorizer(c.s, NULL, NULL);
+    if (rc == SQLITE_OK && c.g.erasable)
+        rc = sexec(&c, "ATTACH ':memory:' AS chk;"
+                       "CREATE TABLE chk.erasures(tbl INTEGER, key BLOB, seq INTEGER, "
+                       "PRIMARY KEY(tbl,key,seq)) WITHOUT ROWID");
+    if (rc == SQLITE_OK && c.g.erasable)
+        rc = collect_erasures(&c, sqlite3_value_int64(argv[0]));
     /* Undoing a cascade re-inserts children before their parent: check foreign keys at the
      * end. Turning the pragma off again would forget violations, so it is left on inside the
      * caller's transaction; COMMIT turns it off. */
@@ -1367,11 +1727,12 @@ static void fn_rewind(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     sqlite3_int64 undone = 0;
     L->ddl = LEDGER_DDL_INTERNAL;
     if (rc == SQLITE_OK)
-        rc = sqlite3_exec(L->db, "SAVEPOINT ledger_rewind; PRAGMA defer_foreign_keys = ON", NULL,
-                          NULL, &err);
+        rc = sqlite3_exec(L->db, "SAVEPOINT ledger_rewind", NULL, NULL, &err);
     if (rc == SQLITE_OK) {
-        rc = rewind_log(&c, sqlite3_value_int64(argv[0]), (const char *)sqlite3_value_text(argv[1]),
-                        &undone, &err);
+        rc = sqlite3_exec(L->db, "PRAGMA defer_foreign_keys = ON", NULL, NULL, &err);
+        if (rc == SQLITE_OK)
+            rc = rewind_log(&c, sqlite3_value_int64(argv[0]),
+                            (const char *)sqlite3_value_text(argv[1]), &undone, &err);
         if (rc == SQLITE_OK && sqlite3_exec(L->db, "RELEASE ledger_rewind", NULL, NULL, NULL)) {
             rc = sqlite3_extended_errcode(L->db); /* a foreign key the result breaks */
             err = sqlite3_mprintf("ledger: can't rewind: %s", sqlite3_errmsg(L->db));
@@ -1385,6 +1746,7 @@ static void fn_rewind(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     }
     L->ddl = 0;
     ledger_log_close(&c.g);
+    sqlite3_close(c.s);
     if (rc != SQLITE_OK)
         ledger_result_error(ctx, rc, err);
     else
@@ -1393,6 +1755,9 @@ static void fn_rewind(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
 
 int check_register(sqlite3 *db, ledger *L) {
     int rc = sqlite3_create_function(db, "ledger_check", 0, SQLITE_UTF8 | SQLITE_DIRECTONLY, L,
+                                     fn_check, NULL, NULL);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_create_function(db, "ledger_check", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, L,
                                      fn_check, NULL, NULL);
     if (rc == SQLITE_OK)
         rc = sqlite3_create_function(db, "ledger_rewind", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY, L,

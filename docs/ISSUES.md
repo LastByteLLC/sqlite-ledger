@@ -29,7 +29,7 @@ When an issue is settled, move its outcome into DESIGN.md and delete the row her
 | Q2 | Column names come from `_ledger_columns`, which is written alongside the triggers but isn't in the log. Editing it mislabels `old`/`new`; `ledger_check()` doesn't verify it yet | todo | Check it against the table replay in `ledger_check()` |
 | Q3 | `ledger_history` matches the key by value *and type*: `ledger_history('t', '1')` doesn't find integer key 1. No column affinity is applied | decide | Apply the key columns' affinity to the argument |
 | Q4 | Composite keys are given as a JSON array, which can't hold a BLOB. A one-column BLOB key works | documented | Accept a CBOR key BLOB too |
-| Q5 | Without the row index, `ledger_history` decodes the whole log. In that mode a key change whose row data was erased isn't found under its new key (the new key is in the erased data) | ponytail | Turn on `row_index` (on by default for erasable ledgers) |
+| Q5 | Without the row index, `ledger_history` decodes the whole log. Legacy UPDATE entries without a committed new key cannot be found under that key after erasure. | ponytail | The row index supplies the second key for older indexed entries. |
 | Q6 | `ledger_history(name, …)` covers every table ever tracked under that name: after untrack/track, and also an unrelated table that reused the name after a drop | decide | Restrict to the newest `tbl`, or add a `tbl` id argument |
 | Q7 | For entries other than row changes, `new` is the entry's fields as a JSON array (shape per type, see FORMAT.md), not an object | decide | Named objects per type |
 | Q8 | Per row: a lookup for the column version, and for `ledger_history` with the row index, a backwards search for the `TXN` | ponytail | Cache version ranges; index TXN positions |
@@ -45,7 +45,6 @@ When an issue is settled, move its outcome into DESIGN.md and delete the row her
 | C2 | The replay maps columns by position when the count is unchanged, else by name. Several renames and adds to one table in one `ledger_exec` can make it report rows falsely | ponytail | Log a column mapping in `SCHEMA` |
 | C3 | Tables whose `CREATE` needs application functions or collations can't be replayed; reported as a problem | documented | Register them on the scratch database |
 | C4 | The log is read once per tracked table | ponytail | One pass for all tables |
-| C5 | `ERASE` entries are accepted unchecked, and a missing vault row is always a problem | todo | Step 12 |
 
 ## Capture and schema (steps 3–5)
 

@@ -10,9 +10,9 @@ the log takes O(log n) hashes, and so does proving that a newer log only appends
 
 > **Status: pre-alpha.** Working: `ledger_init`, `ledger_track` / `ledger_untrack` (every
 > INSERT, UPDATE and DELETE on a tracked table is logged), `ledger_exec` (schema changes),
-> `ledger_entry_json`, `ledger_check`, `ledger_rewind`, `ledger_changes`, `ledger_history`,
-> `ledger_size`, `ledger_peaks`, and the proof functions. The Merkle Mountain Range passes the
-> IETF working group's vectors. Not yet: erase, `ledger_diff`, `ledger_as_of`,
+> `ledger_entry_json`, `ledger_check`, `ledger_rewind`, `ledger_erase`, `ledger_changes`,
+> `ledger_history`, checkpoints, and the proof functions. The Merkle Mountain Range passes
+> the IETF working group's vectors. Planned: `ledger_diff`, `ledger_as_of`, and
 > `ledger_changeset`. Known issues: [docs/ISSUES.md](docs/ISSUES.md).
 > The API below is the design target and may change.
 
@@ -84,8 +84,26 @@ SELECT value FROM json_each(ledger_check());
 SELECT ledger_rewind(1000, 'revert bad import');
 
 -- Erasable ledgers only: delete a row's stored values from history; proofs stay valid.
-SELECT ledger_erase('accounts', 42, 'GDPR request #17');
+SELECT ledger_erase('accounts', 42, 'retention request');
+
+-- Verified checkpoints for non-erasable ledgers, created in autocommit mode.
+SELECT ledger_checkpoint('/absolute/path/checkpoint.sqlite'); -- receipt sequence
+SELECT ledger_checkpoint_verify('/absolute/path/checkpoint.sqlite');
+SELECT value FROM json_each(ledger_check('/absolute/path/checkpoint.sqlite'));
 ```
+
+For erasure, pass a table name or a specific tracking id. Single-column keys are
+SQL values. Composite keys are canonical CBOR arrays in PRIMARY KEY order, as
+stored in `_ledger_rowidx.key`. The return value counts removed vault rows.
+Erasure records the request and keeps the row commitments and proofs intact.
+It removes historical values from the vault. Live rows, external copies, and
+physical SQLite storage remnants are outside the operation.
+
+A checkpoint is a compact copy of the main database. Its receipt commits to the
+file bytes and the ledger prefix it contains. An interrupted checkpoint can leave
+a file without a receipt. Passing a verified checkpoint to `ledger_check` seeds
+row replay while retaining the full tree and schema checks. Checkpoint creation
+and replay require SQLite's in-memory deserialize support.
 
 The `ledger_verify_*` functions never read the database. They take the entry bytes (or peaks)
 and a proof, so an outside verifier can check a proof without access to the database. Invalid
@@ -234,6 +252,7 @@ src/proof.c          ledger_prove, ledger_consistency, ledger_verify_*
 src/track.c          ledger_track, ledger_untrack, and the trigger callback _ledger_append
 src/schema.c         ledger_exec, the DDL authorizer, and detection of unlogged DDL
 src/entry_json.c     ledger_entry_json adapter over the canonical codec
+src/recovery.c       vault erasure and verified checkpoint snapshots
 src/check.c          ledger_check (entries, tree, vault, schema, a replay of each table) and
                      ledger_rewind
 src/query.c          ledger_changes, ledger_history (table-valued functions)

@@ -46,6 +46,16 @@ size_t codec_row(int type, int64_t tbl, const codec_value *key, size_t nkey,
                  const codec_value *old_row, const codec_value *new_row, size_t ncols,
                  const uint8_t *commit, uint8_t *buf, size_t cap);
 
+/* A committed UPDATE may expose the new primary key after its payload commitment. */
+size_t codec_row_keys(int type, int64_t tbl, const codec_value *key, size_t nkey,
+                      const codec_value *old_row, const codec_value *new_row, size_t ncols,
+                      const uint8_t *commit, const codec_value *new_key, uint8_t *buf, size_t cap);
+
+size_t codec_erase(int64_t tbl, const codec_value *key, size_t nkey, const char *reason,
+                   uint8_t *buf, size_t cap);
+size_t codec_checkpoint(int64_t leaves, const uint8_t *peaks, size_t len, const uint8_t digest[32],
+                        uint8_t *buf, size_t cap);
+
 /* A primary key as a CBOR array of its values: the key element of a row entry, and the
  * key column of _ledger_rowidx. */
 size_t codec_key(const codec_value *key, size_t nkey, uint8_t *buf, size_t cap);
@@ -91,6 +101,12 @@ int codec_canonical(const uint8_t *e, size_t n);
 
 /* Checks the required fields of a decoded format 1 entry. If the row payload is a
  * commitment, writes its item index to commitment, otherwise writes SIZE_MAX. */
+/* Ordinal of a direct entry field in the decoded preorder list, or n if absent. */
+size_t codec_field(const codec_item *it, size_t n, size_t field);
+
+/* Validates a nonempty flat primary-key array of SQLite scalars. */
+int codec_key_items(const codec_item *it, size_t n, size_t pos);
+
 int codec_entry_shape(const codec_item *it, size_t n, size_t *commitment);
 
 #endif

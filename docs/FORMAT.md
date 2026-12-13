@@ -185,3 +185,19 @@ keep the sign of zero (`-0.0`).
 
 `ledger_changes` and `ledger_history` write values the same way (one renderer,
 `src/entry_json.c`).
+
+### ERASE and CHECKPOINT
+
+```
+ERASE       [9, tbl, key, reason / null]
+CHECKPOINT  [10, size, peaks, file_sha256]
+```
+
+An ERASE covers matching row entries earlier in the ledger for the given table id.
+In a committed UPDATE, the writer may append the new key array after the commitment
+when a primary key changes. In that case ERASE matches either key. Vault deletion
+does not change the committed entries.
+
+A checkpoint covers the first `size` leaves. `peaks` is the accumulator in format
+section 1 and `file_sha256` is the SHA-256 of the standalone compact SQLite file.
+The file path is supplied by the caller and is not part of the receipt.

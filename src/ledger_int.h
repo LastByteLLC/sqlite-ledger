@@ -23,7 +23,8 @@ enum {
     LEDGER_UNTRACK = 6,
     LEDGER_REWIND = 7,
     LEDGER_TXN = 8,
-    LEDGER_ERASE = 9
+    LEDGER_ERASE = 9,
+    LEDGER_CHECKPOINT = 10
 };
 
 /* Per-connection state. Pass it as user data to every function that needs it; it is
@@ -106,14 +107,17 @@ size_t ledger_log_decode(ledger_log *g, const void *e, int len);
 typedef struct {
     int op;
     sqlite3_int64 tbl;
-    codec_value *key, *a, *b;
+    codec_value *key, *a, *b, *new_key;
     int nkey, na, nb;
     codec_item mask;
+    int erased;
+    uint8_t *old_blob, *new_blob;
+    size_t old_len, new_len;
 } ledger_row;
 enum {
     LEDGER_ROW_OK,
     LEDGER_ROW_MALFORMED,
-    LEDGER_ROW_NO_VAULT, /* erased */
+    LEDGER_ROW_NO_VAULT, /* requires a matching ERASE record */
     LEDGER_ROW_BAD_HASH,
     LEDGER_ROW_BAD_PAYLOAD
 };
@@ -123,6 +127,7 @@ enum {
 int ledger_parse_row(ledger_log *g, sqlite3_int64 seq, const codec_item *it, size_t n,
                      ledger_row *r);
 void ledger_row_free(ledger_row *r);
+int recovery_has_erase(ledger *L, sqlite3_int64 seq, const ledger_row *r, int *found);
 
 /* Bit i of an UPDATE's mask. */
 int ledger_mask_bit(const codec_item *m, int i);
@@ -132,6 +137,12 @@ int query_register(sqlite3 *db, ledger *L);
 
 /* Registers ledger_check and ledger_rewind. */
 int check_register(sqlite3 *db, ledger *L);
+int recovery_register(sqlite3 *db, ledger *L);
+int recovery_key_blob(const codec_value *v, size_t n, uint8_t **out, size_t *len);
+int ledger_check_db(ledger *L, sqlite3 *snapshot, sqlite3_int64 prefix, char **json, char **err);
+int checkpoint_open(ledger *L, const char *path, sqlite3 **snapshot, sqlite3_int64 *prefix,
+                    char **err);
+
 int entry_json_register(sqlite3 *db);
 
 /* JSON (src/entry_json.c, FORMAT.md "JSON inspection"): a string; an SQLite value; and the
