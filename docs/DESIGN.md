@@ -1,7 +1,7 @@
 # sqlite-ledger design and implementation plan
 
 Status: agreed design, not yet implemented. The README covers what the extension does and how to
-use it; this file covers the decisions behind it and the order of the work.
+use it; this file covers the decisions behind it, the order of the work, and what is still open.
 
 ## Decisions
 
@@ -10,11 +10,15 @@ use it; this file covers the decisions behind it and the order of the work.
 | Log structure | Merkle Mountain Range per `draft-ietf-scitt-receipts-mmr-profile` (the successor of `draft-bryce-cose-receipts-mmr-profile-02`) |
 | Hash | SHA-256, vendored (`vendor/sha-2`) |
 | Entry encoding | Deterministic CBOR (RFC 8949 §4.2.1), arrays only, no maps, via vendored QCBOR 1.7.0 |
-| Leaf | One leaf per row change, plus one per schema / track / rewind event |
+| Leaf | One leaf per row change, plus one per init / transaction / schema / track / rewind / erase event |
 | Capture | `AFTER` triggers calling `ledger_append()`; `recursive_triggers` on |
+| Configuration | Set once by `ledger_init()`, written as entry 0 (`INIT`), never changed |
 | Schema changes | Logged: through `ledger_exec()`, with automatic detection as a fallback |
 | Rewind | Inverse replay over the whole database, written as new logged changes plus a `REWIND` entry |
-| Checkpoints / snapshots | Later (step 9) |
+| Erasure | Optional, for the whole ledger (`erasable` config). Row data is committed by salted hash, values live in a deletable vault |
+| Querying | Change feed, row history, diff, as-of, SQLite changeset export |
+| Checkpoints / snapshots | Later (step 13) |
+| Actor / "who" | Not in scope |
 
 ## Guarantees and limits
 
@@ -27,6 +31,28 @@ use it; this file covers the decisions behind it and the order of the work.
 - **Out of scope:** virtual tables, temp tables, and rowid tables without a declared `PRIMARY KEY`
   or `INTEGER PRIMARY KEY` (`VACUUM` can renumber their rowids). Generated columns are not logged.
 
+## Configuration: `ledger_init(json)`
+
+```sql
+SELECT ledger_init('{"erasable": true}');   -- optional; must come before the first ledger_track
+```
+
+- Creates the ledger tables and appends `INIT [0, format_version, config]` at seq 0. If it is never
+  called, the first `ledger_track` calls it with `{}`.
+- `config` is an array of `[name, value]` pairs, sorted by name (bytewise UTF-8), names unique.
+  **Every known option is written out, including defaults**, so entry 0 alone says how to read the
+  rest of the log.
+- The configuration can never change. A second `ledger_init` fails.
+- `ledger_init` rejects unknown names. Readers (the extension, verifiers) refuse a log whose `INIT`
+  holds a name they don't know, because an option may change how later entries are read. A new
+  option therefore needs a new reader, and bumps the format's minor version.
+- `_ledger_meta` caches the configuration; `ledger_check()` compares the cache with entry 0.
+
+| Option | Type | Default | Meaning |
+|--------|------|---------|---------|
+| `erasable` | bool | `false` | Row data is stored as a salted hash; values live in `_ledger_vault` and can be erased |
+| `row_index` | bool | `true` if `erasable`, else `false` | Keep `_ledger_rowidx` so history and erase don't scan the whole log |
+
 ## Capturing changes
 
 | Case | Mechanism |
@@ -36,6 +62,17 @@ use it; this file covers the decisions behind it and the order of the work.
 | FK `ON DELETE CASCADE` / `SET NULL` | Fire the child table's triggers (logged if the child table is tracked) |
 | `DELETE FROM t` (truncate) | SQLite skips its fast truncate path when triggers exist, so each row is logged |
 | Primary-key change | Logged as an UPDATE whose changed columns include the key; `key` holds the old key |
+
+### Transactions
+
+SQLite allows one writer at a time, so a transaction's entries are always next to each other in
+the log. The first logged write of each transaction appends `TXN [8, ts]`; every entry up to the
+next `TXN` belongs to that transaction. The timestamp is stored once per transaction, not per row.
+
+- A commit hook and a rollback hook clear the connection's "header written" flag. Both chain to
+  any hook the application set before loading the extension.
+- `ledger_append` already reads the log size. If a `ROLLBACK TO` removed the header (its seq is no
+  longer below the size), the next append writes a new one.
 
 ### Schema changes
 
@@ -69,38 +106,59 @@ SQLite value to CBOR: `NULL` → simple(22), `INTEGER` → major 0/1, `REAL` →
 byte string under a private tag, so the bytes are kept and the CBOR stays valid.
 
 ```
-INSERT   [1, tbl, ts, key, new_row]
-UPDATE   [2, tbl, ts, key, changed_mask, old_vals, new_vals]   # changed columns only
-DELETE   [3, tbl, ts, key, old_row]
-SCHEMA   [4, ts, stmt / null, [[type, name, old_sql / null, new_sql / null], ...]]
-TRACK    [5, tbl, ts, name, create_sql]
-UNTRACK  [6, tbl, ts]
-REWIND   [7, ts, target_seq, size_before, peaks_before, reason]
+INIT     [0, format_version, [[name, value], ...]]      # seq 0 only
+INSERT   [1, tbl, key, P]         P = new_row
+UPDATE   [2, tbl, key, mask, P]   P = [old_vals, new_vals]   # changed columns only
+DELETE   [3, tbl, key, P]         P = old_row
+SCHEMA   [4, stmt / null, [[type, name, old_sql / null, new_sql / null], ...]]
+TRACK    [5, tbl, name, create_sql]
+UNTRACK  [6, tbl]
+REWIND   [7, target_seq, size_before, peaks_before, reason]
+TXN      [8, ts]                                        # starts each transaction
+ERASE    [9, tbl, key, reason]
 ```
 
 - `tbl` is a small integer assigned by `TRACK`, so table names are not repeated in every entry.
-- `ts` is milliseconds since the Unix epoch. It is absolute, not relative to the previous entry,
-  so each entry can be checked on its own. The writer sets it, so it carries no more trust than
+- `ts` is milliseconds since the Unix epoch, set by the writer, so it carries no more trust than
   the writer does.
 - `key` is an array of primary-key values. Rows are arrays in column order, without generated
-  columns.
+  columns. `mask` is an integer bitmask of the changed columns.
 - Entry types 1–3 hold exactly what both replay (forward) and rewind (backward) need.
+- Readers ignore extra trailing elements in an entry they otherwise understand, so later versions
+  can add fields.
 
 Leaf hash = `SHA-256(0x00 || entry_cbor)`. Interior node = `SHA-256(pos_be64 || left || right)`
 (draft §8.2).
 
+### Erasable mode
+
+With `erasable: true`, `P` in INSERT/UPDATE/DELETE is replaced by
+`tag(commit, SHA-256(salt || cbor(P)))`. The 16-byte salt comes from `sqlite3_randomness`, which
+also works on wasm. The salt and `cbor(P)` go in `_ledger_vault`.
+
+- One hash per change, not per value: about 35 bytes in the entry plus the vault row.
+- `ledger_erase(tbl, key, reason)` deletes the vault rows of every change to that key and appends
+  `ERASE`. The tree and all proofs stay valid.
+- Primary keys, table names and schema SQL stay in plain text: history, rewind and changeset
+  export need the key. Use surrogate keys for tables that hold personal data.
+- Rewind refuses to restore an erased change. Query functions show an erased change as
+  `{"$erased": true}`.
+
 ### Storage
 
 ```sql
-_ledger_meta(key TEXT PRIMARY KEY, value)            -- format version, schema_version, ...
-_ledger(seq INTEGER PRIMARY KEY, entry BLOB NOT NULL) -- seq = 0-based leaf index
-_ledger_mmr(idx INTEGER PRIMARY KEY, hash BLOB NOT NULL)
+_ledger_meta(key TEXT PRIMARY KEY, value)                -- cached config, schema_version, ...
+_ledger(seq INTEGER PRIMARY KEY, entry BLOB NOT NULL)    -- seq = 0-based leaf index
+_ledger_mmr(idx INTEGER PRIMARY KEY, hash BLOB NOT NULL) -- interior nodes only
+_ledger_vault(seq INTEGER PRIMARY KEY, salt BLOB NOT NULL, payload BLOB NOT NULL)  -- erasable only
+_ledger_rowidx(tbl, key BLOB, seq, PRIMARY KEY (tbl, key, seq)) WITHOUT ROWID       -- row_index only
 ```
 
 Leaf hashes are not stored, because they can be recomputed from `entry`. `_ledger_mmr` holds
-interior nodes only, about 32 bytes per change. Later, a setting could store only nodes at height ≥ k,
-saving about 2ᵏ× the space but making each proof rehash up to 2ᵏ leaves. `BEFORE UPDATE/DELETE`
-triggers on the three tables `RAISE(ABORT)` to stop the ledger being edited by mistake.
+interior nodes only, about 32 bytes per change. Later, a setting could store only nodes at height
+≥ k, saving about 2ᵏ× the space but making each proof rehash up to 2ᵏ leaves. `BEFORE
+UPDATE/DELETE` triggers `RAISE(ABORT)` on every ledger table, except deletes from `_ledger_vault`
+made by `ledger_erase`.
 
 ## Integrity check: `ledger_check()`
 
@@ -111,7 +169,10 @@ A table-valued function that returns one row per problem; an empty result means 
    tables. O(n) now; checkpoints will later limit this to the changes since the last checkpoint.
 3. **Schema:** compare the tracked triggers and `sqlite_schema` with the last `SCHEMA`/`TRACK`
    entries.
-4. **Outside anchor:** `ledger_verify_consistency(old, new, proof, old_peaks, new_peaks)` against
+4. **Config:** `_ledger_meta` matches entry 0.
+5. **Vault (erasable):** every vault row hashes to its commitment; every missing row is covered by
+   an `ERASE`.
+6. **Outside anchor:** `ledger_verify_consistency(old, new, proof, old_peaks, new_peaks)` against
    peaks stored somewhere else. O(log n) per old peak.
 
 A per-table running hash was rejected: adding up 256-bit hashes can be forged (Wagner's
@@ -128,37 +189,75 @@ The rewind is a compensating transaction, like `git revert`. History is never de
 3. Append `REWIND [target_seq, size_before, peaks_before, reason]`.
 4. Release. Any error rolls back the whole rewind, leaving no partial rewind and no log entry.
 
-It refuses to rewind across a `SCHEMA`, `TRACK` or `UNTRACK` entry. Rewinding a rewind works,
-because it is just more entries. Cost is O(changes since `seq`).
+It refuses to rewind across a `SCHEMA`, `TRACK` or `UNTRACK` entry, or over an erased change.
+Rewinding a rewind works, because it is just more entries. Cost is O(changes since `seq`).
 
-Later (step 9): `ledger_checkpoint()` writes a `VACUUM INTO` snapshot and logs its state hash.
-Rewinding far back then compares the live tables with the verified snapshot and applies the
-differences as logged writes. `ledger_as_of(table, seq)` gives a read-only view of a table at an
-earlier point.
+## Query functions
+
+All return row data as JSON, built by one shared decoder (`ledger_entry_json(entry)`).
+
+| Function | Returns | How |
+|----------|---------|-----|
+| `ledger_changes(since_seq)` | seq, txn, ts, op, tbl, key, old, new | Scan the log in order (change feed) |
+| `ledger_history(tbl, key)` | every change to one row | `_ledger_rowidx` if enabled, else a full scan |
+| `ledger_diff(a, b)` | tbl, key, net op, old, new | Fold the changes between `a` and `b` into one net change per key |
+| `ledger_as_of(tbl, seq)` | key, row | Live table minus the changes after `seq`; checkpoints speed it up |
+| `ledger_changeset(a, b)` | BLOB | SQLite's changeset format, written by the extension (the session API is not available to loadable extensions) |
 
 ## Build order
 
 Each step ships with its tests and must pass CI (native and wasm) before the next starts.
 
-0. **Spike and spec.** Read `draft-ietf-scitt-receipts-mmr-profile`, then write `docs/FORMAT.md`.
-   ~~Check that DDL can run from inside a SQL function~~ (done, see below).
-   ~~Choose a CBOR library~~ (QCBOR 1.7.0, vendored).
-1. **MMR core** `src/mmr.c` (no SQLite): append, peaks, inclusion and consistency proofs and
-   verification. Vectors generated from the draft's Python pseudocode; every proof checked for
-   all sizes up to 2¹⁰.
-2. **Entry encoder** `src/codec.c`: encode and decode with canonical checks. Round-trip tests, the
-   same bytes on native and wasm, and a fuzz target for the decoder.
-3. **Storage and append:** the tables, `ledger_append()`, and the guard triggers.
-4. **Tracking:** `ledger_track`/`ledger_untrack`, `recursive_triggers`, and a test for each case
-   in "Capturing changes".
-5. **Schema logging:** `ledger_exec`, the authorizer, and fallback detection.
-6. **Proofs:** `ledger_size`, `ledger_peaks`, `ledger_prove`, `ledger_consistency`,
-   `ledger_verify_*`.
-7. **`ledger_check()`**, with one tamper test per check.
-8. **`ledger_rewind()`**: go forward, rewind, then check that table contents match, the ledger
-   only grew, and `ledger_check()` passes.
-9. **Checkpoints and `ledger_as_of`.**
-10. **Benchmarks** (extra cost per logged row), release files, docs.
+| # | Step | Depends on | Notes |
+|---|------|-----------|-------|
+| 0a | Settle the open decisions below | — | |
+| 0b | Read `draft-ietf-scitt-receipts-mmr-profile`; write `docs/FORMAT.md` and vectors for both modes | 0a | The format is fixed from here. ~~DDL from a SQL function~~ and ~~CBOR library~~ done |
+| 0c | CI: ASan/UBSan, a fuzz job, first real CI run | — | Alongside 0a |
+| 1 | MMR core `src/mmr.c` (no SQLite): append, peaks, proofs, verification | 0b | Every proof checked for all sizes up to 2¹⁰ |
+| 2 | Entry codec `src/codec.c`: all types, commitment form, canonical decode, JSON decoder | 0b | Alongside step 1. Round trips, same bytes native/wasm, decoder fuzz target |
+| 3 | Storage and `ledger_append`: `ledger_init`, tables, guard triggers, vault, `TXN` headers, hooks | 1, 2 | |
+| 4 | Tracking: `ledger_track`/`ledger_untrack`, row index | 3 | One test per case in "Capturing changes" |
+| 5 | Schema logging: `ledger_exec`, authorizer, fallback detection | 4 | |
+| 6 | Proofs: `ledger_size`, `ledger_peaks`, `ledger_prove`, `ledger_consistency`, `ledger_verify_*` | 1, 3 | Alongside 4–5 |
+| 7 | `ledger_check()` | 4–6 | One tamper test per check |
+| 8 | `ledger_rewind()` | 5, 7 | Forward → rewind → contents match, log only grew, check passes |
+| 9 | `ledger_changes`, `ledger_history` | 4 | Alongside 5–8 |
+| 10 | `ledger_diff`, `ledger_as_of` | 9 | |
+| 11 | `ledger_changeset` | 10 | Checked against SQLite's session extension in a test-only build |
+| 12 | `ledger_erase` | 7, 8 | |
+| 13 | Checkpoints: `VACUUM INTO` snapshot + logged state hash; speeds up as_of, check, long rewinds | 7–10 | |
+| 14 | Benchmarks (per row, per transaction, both modes), release files, docs | all | v0.1 |
+
+## Open decisions
+
+Proposed answers are what the plan above assumes.
+
+**Change the format (settle in 0a):**
+
+| # | Decision | Proposed |
+|---|----------|----------|
+| A | `TXN` header entry per transaction | Yes |
+| D | Timestamp only in `TXN` | Yes |
+| E | Room to grow | `format_version` + options in `INIT`; trailing elements ignored |
+| M | One header per transaction: ~30 bytes extra on single-row autocommit writes | Accept |
+| V | Default when `ledger_init` isn't called | `{}` (not erasable) |
+| W | Primary keys in plain text in erasable mode | Yes; document surrogate keys |
+
+**Don't change the format:**
+
+| # | Decision | Proposed |
+|---|----------|----------|
+| F | Signing (algorithm, library that builds for wasm, key location) | After v0.1; signatures sit outside entries |
+| G | Hash algorithm | SHA-256 only; a format version can change it |
+| H | Interior-node storage density | Store all; revisit with step 14 numbers |
+| I | Rewind across schema changes | Refuse |
+| J | Tables without a declared primary key | Reject |
+| K | Minimum SQLite version | 3.38; confirm in step 4 |
+| L | Distribution | GitHub releases; packaging later |
+| R | BLOB / non-UTF-8 text in JSON output | `{"$b": "<base64>"}` |
+| S | Shape of `ledger_as_of` | Fixed columns `(key, row JSON)` |
+| T | `ledger_changeset` across a schema change | Refuse; caller splits the range |
+| U | Commit/rollback hooks vs the application's own | Chain; document load order |
 
 ## Findings
 
@@ -177,10 +276,10 @@ SQLite 3.53.4 (macOS) and 3.45.1 (Ubuntu 24.04).
 | DML (`INSERT`) from a function called by a trigger | works | works |
 
 What this means for the design:
-- `ledger_track`, `ledger_untrack`, `ledger_exec` and `ledger_rewind` must be called as
-  `SELECT ledger_xxx(...)` with no `FROM`. Before running anything, they check
-  `sqlite3_stmt_busy` on the connection's other statements and return a clear error if any is
-  still running.
+- `ledger_init`, `ledger_track`, `ledger_untrack`, `ledger_exec`, `ledger_rewind` and
+  `ledger_erase` must be called as `SELECT ledger_xxx(...)` with no `FROM`. Before running
+  anything, they check `sqlite3_stmt_busy` on the connection's other statements and return a clear
+  error if any is still running.
 - `ledger_exec` wraps its work in a savepoint, so a failure rolls back both the DDL and its
   `SCHEMA` entry together.
 - The fallback schema detection in `ledger_append()` (called from triggers) only writes rows, so

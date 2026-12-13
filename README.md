@@ -28,12 +28,19 @@ SELECT ledger_version();
 ## Planned API
 
 ```sql
+-- Optional, once, before tracking anything. Fixed for the life of the ledger.
+SELECT ledger_init('{"erasable": true}');
+
 -- Start / stop recording changes to a table (installs AFTER INSERT/UPDATE/DELETE triggers).
 SELECT ledger_track('accounts');
 SELECT ledger_untrack('accounts');       -- the existing ledger is kept
 
--- Every change lands in the append-only _ledger table; seq is the 0-based leaf index.
-SELECT seq, tbl, op, row_key, old, new, leaf_hash FROM _ledger;
+-- Every change lands in the append-only _ledger table as a CBOR entry; seq is the leaf index.
+SELECT * FROM ledger_changes(0);         -- change feed: seq, txn, ts, op, tbl, key, old, new
+SELECT * FROM ledger_history('accounts', 42);
+SELECT * FROM ledger_diff(500, 1000);    -- net change per row between two points
+SELECT * FROM ledger_as_of('accounts', 500);
+SELECT ledger_changeset(500, 1000);      -- SQLite session-extension changeset BLOB
 
 -- Number of leaves, and the accumulator (the MMR's peaks), now or at an earlier size.
 SELECT ledger_size();
@@ -56,6 +63,9 @@ SELECT * FROM ledger_check();
 
 -- Undo everything after entry 1000. The undo is itself logged, plus a REWIND entry.
 SELECT ledger_rewind(1000, 'revert bad import');
+
+-- Erasable ledgers only: delete a row's stored values from history; proofs stay valid.
+SELECT ledger_erase('accounts', 42, 'GDPR request #17');
 ```
 
 The `ledger_verify_*` functions never read the database. They only take hashes and a proof, so
@@ -88,9 +98,9 @@ which the IETF SCITT working group now carries on as `draft-ietf-scitt-receipts-
   plus 1, as an 8-byte big-endian integer. The draft leaves the leaf format to the application;
   here `leaf = SHA-256(0x00 || entry)`. The `0x00` prefix means no entry can hash to the same input
   as an interior node.
-- **Storage:** one insert-only table, `_ledger_mmr(idx INTEGER PRIMARY KEY, hash BLOB)`. Adding a
-  leaf inserts the leaf and any parents it completes: at most log n rows, and under 2 on average.
-  Nothing is ever updated.
+- **Storage:** entries in `_ledger(seq, entry)`, interior nodes in
+  `_ledger_mmr(idx, hash)`. Leaf hashes are recomputed from entries. Adding a leaf inserts the
+  parents it completes: at most log n rows, and 1 on average. Neither table is ever updated.
 - **Proofs:** an inclusion proof is the path from a leaf up to its peak. When later appends merge
   that peak into a taller one, the old proof becomes the start of the new proof, so stored
   receipts only need extending. A consistency proof contains, for each old peak, its path to a
