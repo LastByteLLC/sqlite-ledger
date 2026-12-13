@@ -272,6 +272,7 @@ export async function createBackend(initSqlJs, wasmDir = 'vendor/') {
       if (erasable) db.run(`SELECT ledger_init('{"erasable": true}')`);
     },
     run,
+    exec: (sql, params) => db.exec(sql, params), // as written: no ledger_exec routing, no auto-tracking
     tables,
     tracked,
     rowKey,

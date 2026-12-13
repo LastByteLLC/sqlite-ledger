@@ -180,7 +180,9 @@ calls, so they should also build with Emscripten, though CI does not test that. 
 ### Browser demo
 
 `demo/` is a page that runs the extension in the browser: sql.js rebuilt with the extension
-compiled into SQLite. It edits tracked tables; draws the MMR from `_ledger` and `_ledger_mmr`;
+compiled into SQLite. Three tabs: **Intro** (the idea, live SQL and interactive tree and proof
+diagrams), **Walkthrough** (16 scripted steps, each running its SQL on a fresh database and showing
+what changed in the ledger), and **Playground**, which edits tracked tables; draws the MMR from `_ledger` and `_ledger_mmr`;
 walks each proof step by step; exercises history, rewind, erase (erasable mode), track/untrack,
 `ledger_exec`, consistency proofs and checkpoint files; and runs one-click attacks with plain
 SQLite (forged rows, rewritten or deleted entries, a rebuilt tree, a corrupted node, logging

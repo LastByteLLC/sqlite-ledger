@@ -123,17 +123,73 @@
   .scenarios button span { font-size: 12.5px; color: var(--muted); }
   #checkpoints li, #receipts li { display: block; }
   .opts { display: flex; align-items: center; gap: 6px; font-size: 14px; }
+  /* tabs and the Intro / Walkthrough views */
+  nav.views { display: flex; gap: 4px; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  nav.views button { border: none; border-bottom: 3px solid transparent; border-radius: 0; padding: 10px 14px; font-weight: 600; color: var(--muted); background: none; }
+  nav.views button.on { color: var(--ink); border-bottom-color: var(--accent); }
+  body.attacker nav.views { background: #2a1513; } body.attacker nav.views button { color: #e7bdb8; } body.attacker nav.views button.on { color: #fff; }
+  .view { display: none; } body[data-view="intro"] #introView, body[data-view="tour"] #tourView, body[data-view="play"] #playView { display: block; }
+  .playOnly { display: none; } body[data-view="play"] .playOnly { display: contents; }
+  .doc { max-width: 980px; margin: 0 auto; padding: 18px 20px 60px; }
+  .doc h2 { font-size: 22px; margin: 30px 0 6px; } .doc h2:first-child { margin-top: 6px; }
+  .doc h3 { font-size: 16px; margin: 18px 0 4px; }
+  .doc p { margin: 6px 0; max-width: 760px; }
+  .lead { font-size: 17px; color: #2b3240; }
+  pre.code { background: #10141b; color: #dfe6f1; font: 13px/1.5 var(--mono); padding: 12px 14px; border-radius: 9px; overflow: auto; margin: 8px 0; white-space: pre-wrap; }
+  pre.code .c { color: #7d8a9e; } pre.code .k { color: #8fb8ff; } pre.code .s { color: #b8e0a0; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin: 12px 0; }
+  .flow { display: flex; align-items: stretch; gap: 0; flex-wrap: wrap; margin: 12px 0; }
+  .flow > div { flex: 1; min-width: 130px; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 9px 10px; font-size: 13px; position: relative; margin-right: 22px; }
+  .flow > div:not(:last-child)::after { content: '→'; position: absolute; right: -19px; top: 40%; color: var(--muted); font-size: 18px; }
+  .flow b { display: block; font-size: 13.5px; } .flow code { font: 11.5px var(--mono); color: var(--path); }
+  .cols2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; } @media (max-width: 900px) { .cols2 { grid-template-columns: 1fr; } }
+  .viz { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px; background: #fff; min-height: 60px; }
+  .viz svg { display: block; margin: 0 auto; }
+  .api td:first-child { font: 12.5px var(--mono); white-space: nowrap; color: var(--path); }
+  .api td { vertical-align: top; }
+  .ctl { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 14px; margin: 6px 0; }
+  .ctl input[type=range] { width: 220px; }
+  .result table { font: 12px var(--mono); margin-top: 4px; } .result { max-height: 280px; overflow: auto; }
+  .result .err { color: var(--bad); font: 12.5px var(--mono); white-space: pre-wrap; }
+  .n.fresh rect { fill: #fff6d1; stroke: #b08800; stroke-width: 2; } .n.fresh text { fill: #7a5d00; }
+  .n.old rect { fill: #efe7fd; stroke: #6d3fc9; stroke-width: 2.5; } .n.old text { fill: #6d3fc9; }
+  /* walkthrough */
+  .tour { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 16px; max-width: 1400px; margin: 0 auto; padding: 16px 20px 40px; }
+  @media (max-width: 900px) { .tour { grid-template-columns: 1fr; } }
+  .steps { list-style: none; margin: 0; padding: 0; font-size: 13.5px; }
+  .steps li { padding: 6px 8px; border-radius: 7px; cursor: pointer; color: var(--muted); display: flex; gap: 8px; }
+  .steps li.done { color: var(--ink); } .steps li.on { background: var(--path-bg); color: var(--path); font-weight: 600; }
+  .steps li span { font: 12px var(--mono); width: 20px; text-align: right; }
+  .stepnav { display: flex; gap: 8px; align-items: center; margin: 12px 0; flex-wrap: wrap; }
+  .stepcmd { margin-top: 10px; } .stepcmd .label { font: 600 12px system-ui, sans-serif; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-top: 10px; }
+  .status { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 12.5px; font-weight: 600; }
+  .status.ok { background: var(--ok-bg); color: var(--ok); } .status.bad { background: var(--bad-bg); color: var(--bad); }
+  .mini { font-size: 12.5px; } .mini td { padding: 3px 6px; } .mini tr.fresh td { background: #fff6d1; } .mini tr.bad td { background: var(--bad-bg); }
+  .callout { border-left: 3px solid var(--accent); background: var(--path-bg); padding: 8px 12px; border-radius: 0 8px 8px 0; margin: 10px 0; font-size: 14px; }
+  .callout.warn { border-color: var(--bad); background: var(--bad-bg); }
 </style>
 </head>
-<body>
+<body data-view="intro">
 <header>
   <h1>sqlite-ledger</h1>
   <span class="sub">Tamper-evident audit trail for SQLite, with Merkle proofs</span>
   <span class="pill" id="backendKind">loading…</span>
+  <span class="playOnly">
   <label class="opts" title="Applies on reset: ledger_init('{&quot;erasable&quot;: true}') before tracking"><input type="checkbox" id="erasable"> Erasable ledger</label>
   <button id="reset">Reset demo</button>
   <label class="switch"><input type="checkbox" id="attacker"> Attacker mode</label>
+  </span>
 </header>
+<nav class="views" id="views">
+  <button data-view="intro">Intro</button>
+  <button data-view="tour">Walkthrough</button>
+  <button data-view="play">Playground</button>
+</nav>
+
+<div id="introView" class="view"></div>
+<div id="tourView" class="view"></div>
+
+<div id="playView" class="view">
 
 <div id="banner" class="ok">Loading SQLite…</div>
 
@@ -208,6 +264,7 @@
     </div>
   </section>
 </main>
+</div>
 
 <script src="vendor/sql-wasm.js"></script>
 <script type="module" src="app.js"></script>
