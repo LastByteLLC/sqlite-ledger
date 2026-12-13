@@ -127,8 +127,8 @@ ERASE    [9, tbl, key, reason]
 - Readers ignore extra trailing elements in an entry they otherwise understand, so later versions
   can add fields.
 
-Leaf hash = `SHA-256(0x00 || entry_cbor)`. Interior node = `SHA-256(pos_be64 || left || right)`
-(draft §8.2).
+Leaf and node hashes follow the draft exactly (MMR_SHA256, empty `ts-leaf-data`, entry digest
+= `SHA-256(entry_cbor)`); see [FORMAT.md](FORMAT.md).
 
 ### Erasable mode
 
@@ -211,9 +211,9 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 | # | Step | Depends on | Notes |
 |---|------|-----------|-------|
 | 0a | Settle the open decisions below | — | |
-| 0b | Read `draft-ietf-scitt-receipts-mmr-profile`; write `docs/FORMAT.md` and vectors for both modes | 0a | The format is fixed from here. ~~DDL from a SQL function~~ and ~~CBOR library~~ done |
-| 0c | CI: ASan/UBSan, a fuzz job, first real CI run | — | Alongside 0a |
-| 1 | MMR core `src/mmr.c` (no SQLite): append, peaks, proofs, verification | 0b | Every proof checked for all sizes up to 2¹⁰ |
+| 0b | ~~Read the draft~~ (-01); `docs/FORMAT.md`: tree section done, entry section to do | 0a | The format is fixed from here. ~~DDL from a SQL function~~ and ~~CBOR library~~ done |
+| 0c | ~~CI: ASan/UBSan, fuzz job, wasm tests~~; first real CI run still to do | — | |
+| 1 | MMR core `src/mmr.c` (no SQLite): append, peaks, proofs, verification | 0b | Done: WG known answers; every proof to 2⁸ leaves, pairs to 2⁷, sizes near 2¹⁰ |
 | 2 | Entry codec `src/codec.c`: all types, commitment form, canonical decode, JSON decoder | 0b | Alongside step 1. Round trips, same bytes native/wasm, decoder fuzz target |
 | 3 | Storage and `ledger_append`: `ledger_init`, tables, guard triggers, vault, `TXN` headers, hooks | 1, 2 | |
 | 4 | Tracking: `ledger_track`/`ledger_untrack`, row index | 3 | One test per case in "Capturing changes" |

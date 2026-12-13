@@ -16,6 +16,7 @@ SQLITE_INCDIR ?= $(shell pkg-config --variable=includedir sqlite3)
 ifeq ($(shell uname -s),Darwin)
   EXT    := dylib
   SHARED := -dynamiclib
+  LINT_SYS := -isysroot $(shell xcrun --show-sdk-path)
 else
   EXT    := so
   SHARED := -shared
@@ -30,9 +31,9 @@ HDR := $(wildcard src/*.h) $(wildcard vendor/*/*.h vendor/*/src/*.h vendor/*/inc
 INC := -Ivendor/sha-2 -Ivendor/qcbor/inc -Ivendor/qcbor/inc/qcbor -DQCBOR_DISABLE_FLOAT_HW_USE
 LIB := build/ledger.$(EXT)
 FMT := $(SRC) $(wildcard src/*.h) $(wildcard test/*.c)
-TESTS := build/test_load build/test_sha256 build/test_cbor
+TESTS := build/test_load build/test_sha256 build/test_cbor build/test_mmr
 
-.PHONY: all test wasm format format-check lint clean
+.PHONY: all test sanitize fuzz wasm wasm-test format format-check lint clean
 
 all: $(LIB)
 
@@ -51,10 +52,29 @@ build/test_sha256: test/test_sha256.c vendor/sha-2/sha-256.c | build
 build/test_cbor: test/test_cbor.c $(wildcard vendor/qcbor/src/*.c) | build
 	$(CC) $(STD) $(WARN) $(CFLAGS) $(INC) -o $@ $^
 
+build/test_mmr: test/test_mmr.c test/mmr_vectors.h src/mmr.c src/mmr.h vendor/sha-2/sha-256.c | build
+	$(CC) $(STD) $(WARN) $(CFLAGS) $(INC) -o $@ $(filter %.c,$^)
+
 test: $(LIB) $(TESTS)
 	./build/test_sha256
+	./build/test_mmr
 	./build/test_cbor
 	./build/test_load build/ledger
+
+# Tests under AddressSanitizer + UndefinedBehaviorSanitizer.
+SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+sanitize:
+	rm -rf build
+	$(MAKE) test CFLAGS="$(SAN)"
+	rm -rf build
+
+# libFuzzer target for the MMR verifiers. Needs clang with libFuzzer (not Apple clang).
+FUZZ_TIME ?= 60
+build/fuzz_mmr: test/fuzz_mmr.c src/mmr.c src/mmr.h vendor/sha-2/sha-256.c | build
+	$(CC) $(STD) $(WARN) $(SAN) -fsanitize=fuzzer $(INC) -o $@ $(filter %.c,$^)
+
+fuzz: build/fuzz_mmr
+	./build/fuzz_mmr -max_total_time=$(FUZZ_TIME)
 
 # Static wasm32 archive to link into a WebAssembly SQLite build (built with
 # SQLITE_CORE; register via sqlite3_auto_extension). Copies only the two SQLite
@@ -70,6 +90,22 @@ build/ledger-wasm32.a: $(SRC) $(VENDOR_SRC) $(HDR) | build
 	done
 	$(WASI_SDK)/bin/llvm-ar rcs $@ build/wasm/*.o
 
+# The SQLite-free tests, built for wasm32 and run under wasmtime: same results on a
+# 32-bit target.
+WASMTIME ?= wasmtime
+WASM_TESTS := build/wasm/test_sha256.wasm build/wasm/test_cbor.wasm build/wasm/test_mmr.wasm
+
+build/wasm/test_sha256.wasm: test/test_sha256.c vendor/sha-2/sha-256.c
+build/wasm/test_cbor.wasm: test/test_cbor.c $(wildcard vendor/qcbor/src/*.c)
+build/wasm/test_mmr.wasm: test/test_mmr.c src/mmr.c vendor/sha-2/sha-256.c test/mmr_vectors.h src/mmr.h
+$(WASM_TESTS):
+	mkdir -p build/wasm
+	$(WASI_SDK)/bin/clang --target=wasm32-wasip1 $(STD) $(WARN) -O2 $(INC) -Wl,-z,stack-size=1048576 \
+		-o $@ $(filter %.c,$^)
+
+wasm-test: $(WASM_TESTS)
+	for t in $(WASM_TESTS); do $(WASMTIME) $$t || exit 1; done
+
 format:
 	$(CLANG_FORMAT) -i $(FMT)
 
@@ -77,7 +113,7 @@ format-check:
 	$(CLANG_FORMAT) --dry-run --Werror $(FMT)
 
 lint:
-	$(CLANG_TIDY) $(SRC) -- $(STD) $(INC) $(subst -I,-isystem ,$(SQLITE_CFLAGS))
+	$(CLANG_TIDY) $(SRC) -- $(STD) $(LINT_SYS) $(INC) $(subst -I,-isystem ,$(SQLITE_CFLAGS))
 
 build:
 	mkdir -p build
