@@ -1,5 +1,5 @@
 import { createBackend } from './backend.js';
-import { rootFromProof, short } from './merkle.js';
+import { short } from './merkle.js';
 
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) =>
@@ -108,7 +108,7 @@ function parseCsv(text) {
 
 // Rows go into the open table when its columns cover the file's headers
 // (so a case-log export lands in case_logs); otherwise a new table is created
-// from the headers and tracked automatically.
+// from the headers, through ledger_exec, and tracked.
 function importRecords(name, text) {
   const { be } = state;
   let records = /^\s*[\[{]/.test(text) ? JSON.parse(text) : parseCsv(text);
@@ -123,7 +123,9 @@ function importRecords(name, text) {
   let target = [state.table, ...be.tables()].find((t) => t && fits(t));
   if (!target) {
     target = name.replace(/\.[^.]*$/, '').replace(/\W+/g, '_').replace(/^(\d)/, '_$1') || 'imported';
-    be.run(`CREATE TABLE ${qid(target)} (${headers.map((h) => qid(h) + ' TEXT').join(', ')})`);
+    // The ledger tracks only tables with a PRIMARY KEY.
+    const id = headers.includes('id') ? [] : ['id INTEGER PRIMARY KEY'];
+    be.run(`CREATE TABLE ${qid(target)} (${[...id, ...headers.map((h) => qid(h) + (h === 'id' ? ' PRIMARY KEY' : ' TEXT'))].join(', ')})`);
   }
   const sql = `INSERT INTO ${qid(target)} (${headers.map(qid).join(', ')}) VALUES (${headers.map(() => '?').join(', ')})`;
   const cell = (v) => (v == null || v === '' ? null : typeof v === 'object' ? JSON.stringify(v) : v);
@@ -180,6 +182,8 @@ function setSqlOut(text, isError = false) {
   out.classList.toggle('err', isError);
 }
 
+const problemText = (p) => `${p.check}${p.seq != null ? ` (entry #${p.seq})` : ''}: ${p.detail}`;
+
 // ---------- banner ----------
 function renderBanner() {
   const r = state.result;
@@ -189,11 +193,13 @@ function renderBanner() {
     el.className = 'ok';
     const note = state.auditor.checkpoints.length
       ? ''
-      : ' <span class="note">No checkpoint published yet, so a full rewrite of the ledger would go unnoticed.</span>';
-    el.innerHTML = `Verified: ${n} ${n === 1 ? 'entry' : 'entries'}, root <span class="mono">${short(r.root, 12)}…</span>${note}`;
+      : ' <span class="note">No checkpoint published yet, so a careful rewrite of the ledger would go unnoticed.</span>';
+    el.innerHTML = `ledger_check() passed: ${n} ${n === 1 ? 'entry' : 'entries'}, ${r.peaks.length} ${
+      r.peaks.length === 1 ? 'peak' : 'peaks'
+    }.${note}`;
   } else {
     el.className = 'bad';
-    el.innerHTML = `Tampering detected<ul>${r.problems.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>`;
+    el.innerHTML = `Tampering detected<ul>${r.problems.map((p) => `<li>${esc(problemText(p))}</li>`).join('')}</ul>`;
   }
 }
 
@@ -201,9 +207,15 @@ function renderBanner() {
 function renderApp() {
   const { be } = state;
   const tables = be.tables();
+  const tracked = new Set(be.tracked());
   if (!tables.includes(state.table)) state.table = tables[0] || null;
   $('#tabs').innerHTML = tables
-    .map((t) => `<button data-table="${esc(t)}" class="${t === state.table ? 'on' : ''}">${esc(t)}</button>`)
+    .map(
+      (t) =>
+        `<button data-table="${esc(t)}" class="${t === state.table ? 'on' : ''}">${esc(t)}${
+          tracked.has(t) ? '' : ' (not tracked)'
+        }</button>`,
+    )
     .join('');
   const grid = $('#grid');
   if (!state.table) {
@@ -232,123 +244,131 @@ function renderApp() {
 }
 
 // ---------- ledger ----------
+const OPS = { insert: 'I', update: 'U', delete: 'D', txn: 'T', track: 'K', schema: 'S', init: 'L', untrack: 'K', rewind: 'R', erase: 'E' };
+const fmtObj = (obj) =>
+  obj && typeof obj === 'object' ? Object.entries(obj).map(([k, v]) => `${k}: ${v}`).join(', ') : '(unreadable)';
+
 function summarize(e) {
   const o = e.old ? safeParse(e.old) : null;
   const n = e.new ? safeParse(e.new) : null;
-  const fmt = (obj) =>
-    obj && typeof obj === 'object'
-      ? Object.entries(obj)
-          .map(([k, v]) => `${k}: ${v}`)
-          .join(', ')
-      : '(unreadable)';
-  if (e.op === 'I') return fmt(n);
-  if (e.op === 'D') return 'removed ' + fmt(o);
-  if (!o || !n) return '(unreadable)';
-  const changed = Object.keys(n).filter((k) => o[k] !== n[k]);
-  return changed.length ? changed.map((k) => `${k}: ${o[k]} → ${n[k]}`).join(', ') : 'no change';
+  switch (e.type) {
+    case 'insert':
+      return fmtObj(n);
+    case 'delete':
+      return 'removed ' + fmtObj(o);
+    case 'update':
+      return o && n ? Object.keys(n).map((k) => `${k}: ${o[k]} → ${n[k]}`).join(', ') : '(unreadable)';
+    case 'txn':
+      return 'transaction begins, ' + new Date(e.json[1]).toISOString().replace('T', ' ').slice(0, 23);
+    case 'init':
+      return 'ledger created ' + JSON.stringify(e.json[2]);
+    case 'track':
+      return e.json[3] ?? `tracking ${e.json[2]}`;
+    case 'schema':
+      return e.json[1];
+    default:
+      return e.json ? JSON.stringify(e.json) : '(entry cannot be decoded)';
+  }
 }
 
 function renderLedger() {
   const r = state.result;
-  const bad = new Set(r.bad);
+  const bad = new Set(r.problems.map((p) => p.seq).filter((s) => s != null));
+  const leaves = r.mmr.nodes.filter((n) => !n.left);
   const rows = r.entries
     .map((e, i) => {
-      const field = e.new != null ? 'new' : 'old';
       const change = state.attacker
-        ? `<input class="tamper" data-seq="${e.seq}" data-field="${field}" value="${esc(e[field])}" spellcheck="false">`
+        ? `<input class="tamper" data-seq="${e.seq}" value="${esc(JSON.stringify(e.json))}" spellcheck="false">`
         : esc(summarize(e));
       const action = state.attacker
         ? `<button class="small danger" data-delentry="${e.seq}">Delete</button>`
         : `<button class="small" data-receipt="${e.seq}">Save receipt</button>`;
-      const cls = [bad.has(i) ? 'bad' : '', e.seq === state.selected ? 'sel' : ''].join(' ');
+      const cls = [bad.has(e.seq) ? 'bad' : '', e.seq === state.selected ? 'sel' : ''].join(' ');
+      const time = e.ts ? new Date(e.ts).toISOString().slice(11, 19) : '';
       return `<tr class="${cls}" data-seq="${e.seq}">
         <td class="mono">${e.seq}</td>
-        <td class="mono">${esc(e.ts.slice(11, 19))}</td>
-        <td><span class="op ${e.op}">${e.op}</span></td>
-        <td>${esc(e.tbl)}</td>
-        <td class="mono">${esc(e.row_key)}</td>
+        <td class="mono">${esc(time)}</td>
+        <td><span class="op ${OPS[e.type] || ''}" title="${esc(e.type)}">${OPS[e.type] || '?'}</span></td>
+        <td>${esc(e.tbl ?? '')}</td>
+        <td class="mono">${esc(e.key ?? '')}</td>
         <td class="change" title="${state.attacker ? '' : esc(summarize(e))}">${change}</td>
-        <td class="mono" title="${e.hash}">${short(e.hash)}</td>
+        <td class="mono" title="${leaves[i].hash}">${short(leaves[i].hash)}</td>
         <td>${action}</td></tr>`;
     })
     .join('');
   $('#ledgerTable tbody').innerHTML = rows || '<tr><td colspan="8" class="empty">No entries yet.</td></tr>';
 }
 
-// ---------- tree ----------
+// ---------- tree (an MMR: a row of perfect trees, one per peak) ----------
 function renderTree() {
   const r = state.result;
   const wrap = $('#treeWrap');
-  const n = r.leaves.length;
-  if (!r.tree) {
+  const { nodes, peaks } = r.mmr;
+  const n = r.entries.length;
+  if (!n) {
     wrap.innerHTML = '<p class="empty">The tree appears with the first ledger entry.</p>';
+    $('#peaks').innerHTML = '';
     $('#proof').innerHTML = '';
     return;
   }
-  const bad = new Set(r.bad);
+  const badSeq = new Set(r.problems.map((p) => p.seq).filter((s) => s != null));
   const sel = state.selected == null ? -1 : r.entries.findIndex((e) => e.seq === state.selected);
-  const rootDistrusted = !r.ok;
+  const proof = sel >= 0 ? state.be.proof(state.selected) : null;
+  const proofHashes = new Set(proof ? proof.proof : []);
 
-  const CW = n <= 8 ? 84 : n <= 16 ? 62 : n <= 28 ? 46 : 30;
-  const chars = n <= 8 ? 8 : n <= 16 ? 6 : n <= 28 ? 4 : 0;
-  const NW = CW - 10;
-  const NH = 24;
-  const RH = 54;
-  const height = (node) => (node.left ? 1 + Math.max(height(node.left), height(node.right)) : 0);
-  const H = height(r.tree);
-  const top = 26;
-  const pos = (node) => ({ x: ((node.lo + node.hi) / 2) * CW, y: top + (H - height(node)) * RH });
-  const has = (node, i) => i >= node.lo && i < node.hi;
-  const hasBad = (node) => [...bad].some((i) => has(node, i));
+  const CW = n <= 8 ? 84 : n <= 16 ? 62 : n <= 32 ? 40 : n <= 64 ? 24 : 14;
+  const chars = n <= 8 ? 8 : n <= 16 ? 6 : n <= 32 ? 4 : 0;
+  const NW = Math.max(CW - 8, 8);
+  const NH = chars ? 22 : 12;
+  const RH = chars ? 50 : 30;
+  const H = Math.max(...peaks.map((p) => p.height));
+  const top = 24;
+  const pos = (node) => ({ x: ((node.lo + node.hi) / 2) * CW, y: top + (H - node.height) * RH });
+  const onPath = (node) => sel >= node.lo && sel < node.hi;
+  const peakSet = new Set(peaks);
 
   let edges = '';
-  let nodes = '';
-  (function draw(node, isSibling) {
+  let svgNodes = '';
+  for (const node of nodes) {
     const p = pos(node);
-    const onPath = sel >= 0 && has(node, sel);
-    const isBad = hasBad(node) || (node === r.tree && rootDistrusted);
-    const cls = ['n', isBad ? 'bad' : onPath ? 'path' : isSibling ? 'sib' : ''].join(' ');
-    nodes += `<g class="${cls}"><title>${node.hash}</title>
-      <rect x="${p.x - NW / 2}" y="${p.y}" width="${NW}" height="${NH}" rx="5"></rect>
-      ${chars ? `<text x="${p.x}" y="${p.y + NH / 2}">${node.hash.slice(0, chars)}</text>` : ''}</g>`;
+    const leafBad = !node.left && badSeq.has(r.entries[node.lo].seq);
+    const cls = node.bad || leafBad ? 'bad' : onPath(node) ? 'path' : proofHashes.has(node.hash) ? 'sib' : '';
+    svgNodes += `<g class="n ${cls}${peakSet.has(node) ? ' peak' : ''}"><title>node ${node.index}${peakSet.has(node) ? ' (peak)' : ''}: ${node.hash ?? 'missing'}</title>
+      <rect x="${p.x - NW / 2}" y="${p.y}" width="${NW}" height="${NH}" rx="4"></rect>
+      ${chars ? `<text x="${p.x}" y="${p.y + NH / 2}">${(node.hash ?? '----').slice(0, chars)}</text>` : ''}</g>`;
     if (!node.left) {
-      if (n <= 28) nodes += `<text class="leaflabel" x="${p.x}" y="${p.y + NH + 14}">#${r.entries[node.lo].seq}</text>`;
-      return;
+      if (n <= 32) svgNodes += `<text class="leaflabel" x="${p.x}" y="${p.y + NH + 13}">#${r.entries[node.lo].seq}</text>`;
+      continue;
     }
     for (const child of [node.left, node.right]) {
       const c = pos(child);
-      const childBad = hasBad(child);
-      const childPath = sel >= 0 && has(child, sel);
-      edges += `<line class="edge ${childBad ? 'bad' : childPath ? 'path' : ''}" x1="${p.x}" y1="${p.y + NH}" x2="${c.x}" y2="${c.y}"></line>`;
-      draw(child, onPath && !childPath);
+      const ecls = child.bad || node.bad ? 'bad' : onPath(child) ? 'path' : '';
+      edges += `<line class="edge ${ecls}" x1="${p.x}" y1="${p.y + NH}" x2="${c.x}" y2="${c.y}"></line>`;
     }
-  })(r.tree, false);
-
+  }
   const W = n * CW;
-  const svgH = top + H * RH + NH + 22;
-  const rp = pos(r.tree);
-  wrap.innerHTML = `<svg width="${W}" height="${svgH}" viewBox="0 0 ${W} ${svgH}" role="img" aria-label="Merkle tree with ${n} leaves">
-    <text class="rootlabel" x="${rp.x}" y="14">root</text>${edges}${nodes}</svg>`;
+  const svgH = top + H * RH + NH + 20;
+  const labels = peaks.map((p) => `<text class="rootlabel" x="${pos(p).x}" y="${pos(p).y - 7}">peak</text>`).join('');
+  wrap.innerHTML = `<svg width="${W}" height="${svgH}" viewBox="0 0 ${W} ${svgH}" role="img" aria-label="Merkle mountain range with ${n} leaves">
+    ${labels}${edges}${svgNodes}</svg>`;
 
-  renderProof(sel);
+  $('#peaks').innerHTML = `<strong>ledger_peaks()</strong>, the commitment (${r.size} leaves):
+    <div class="hashes">${r.peaks.map((h, i) => `${i + 1}. ${h}`).join('<br>')}</div>`;
+  renderProof(proof);
 }
 
-function renderProof(index) {
+function renderProof(p) {
   const el = $('#proof');
-  const r = state.result;
-  if (index < 0) {
+  if (!p) {
     el.innerHTML = '<p class="empty">Click a ledger entry to see the proof that it belongs to this tree.</p>';
     return;
   }
-  const p = state.be.proof(r.entries[index].seq);
-  const rebuilt = rootFromProof(p.index, p.size, p.leaf, p.proof);
-  const ok = rebuilt === r.root;
-  el.innerHTML = `<strong>Proof for entry #${p.seq}:</strong> ${p.proof.length} ${
+  el.innerHTML = `<strong>ledger_prove(${p.seq}, ${p.size}):</strong> ${p.proof.length} ${
     p.proof.length === 1 ? 'hash' : 'hashes'
   } instead of all ${p.size} entries.
-    <div class="hashes">${p.proof.map((h, i) => `${i + 1}. ${h}`).join('<br>') || '(single entry: the leaf is the root)'}</div>
-    Root rebuilt from the entry and these hashes: <span class="mono">${short(rebuilt, 12)}…</span>
-    <span class="tag ${ok ? 'ok' : 'bad'}">${ok ? 'matches the root' : 'does NOT match'}</span>`;
+    <div class="hashes">${p.proof.map((h, i) => `${i + 1}. ${h}`).join('<br>') || '(none: the entry is itself a peak)'}</div>
+    ledger_verify_inclusion(entry, ${p.seq}, ${p.size}, proof, peaks):
+    <span class="tag ${p.ok ? 'ok' : 'bad'}">${p.ok ? '1, the entry is in the tree' : '0, the proof does NOT check out'}</span>`;
 }
 
 // ---------- auditor ----------
@@ -358,8 +378,8 @@ function renderAuditor() {
     ? r.checkpoints
         .map(
           (c) => `<li class="${c.ok ? '' : 'bad'}"><span class="tag ${c.ok ? 'ok' : 'bad'}">${c.ok ? 'OK' : 'MISMATCH'}</span>
-            Checkpoint at ${c.size} ${c.size === 1 ? 'entry' : 'entries'}
-            <span class="mono" title="${c.root}">${short(c.root, 16)}…</span></li>`,
+            Checkpoint at ${c.size} ${c.size === 1 ? 'entry' : 'entries'}, ${c.peaks.length} ${c.peaks.length === 1 ? 'peak' : 'peaks'}
+            <span class="mono" title="${c.peaks.join('\n')}">${short(c.peaks[0], 16)}…</span></li>`,
         )
         .join('')
     : '<li class="empty" style="border:none;padding:0">No checkpoints yet.</li>';
@@ -368,8 +388,8 @@ function renderAuditor() {
     ? r.receipts
         .map(
           (c) => `<li class="${c.status === 'ok' ? '' : 'bad'}"><span class="tag ${c.status === 'ok' ? 'ok' : 'bad'}">${label[c.status]}</span>
-            Receipt for entry #${c.seq}: ${c.proof.length} proof ${c.proof.length === 1 ? 'hash' : 'hashes'}, tree of ${c.size}
-            <span class="mono" title="${c.leaf}">${short(c.leaf, 12)}…</span></li>`,
+            Receipt for entry #${c.seq}: ${c.proof.length} proof ${c.proof.length === 1 ? 'hash' : 'hashes'}, ledger of ${c.size}
+            <span class="mono" title="${c.entry}">${short(c.entry, 12)}…</span></li>`,
         )
         .join('')
     : '<li class="empty" style="border:none;padding:0">No receipts yet.</li>';
@@ -380,7 +400,7 @@ function wire() {
   const { be } = state;
 
   $('#tabs').addEventListener('click', (ev) => {
-    const t = ev.target.dataset.table;
+    const t = ev.target.closest('[data-table]')?.dataset.table;
     if (t) {
       state.table = t;
       refresh();
@@ -392,11 +412,11 @@ function wire() {
     const input = ev.target;
     if (!input.dataset.rowid) return;
     if (input.value === input.dataset.orig) return;
+    const args = [state.table, Number(input.dataset.rowid), input.dataset.col, parseValue(input.value)];
     act(() =>
-      be.run(`UPDATE ${qid(state.table)} SET ${qid(input.dataset.col)} = ? WHERE rowid = ?`, [
-        parseValue(input.value),
-        Number(input.dataset.rowid),
-      ]),
+      state.attacker
+        ? be.attacker.editRow(...args)
+        : be.run(`UPDATE ${qid(args[0])} SET ${qid(args[2])} = ? WHERE rowid = ?`, [args[3], args[1]]),
     );
   });
   const addRow = () => {
@@ -461,12 +481,12 @@ function wire() {
     const del = ev.target.dataset.delentry;
     if (receipt) {
       const p = be.proof(Number(receipt));
-      if (p && !state.auditor.receipts.some((x) => x.seq === p.seq && x.size === p.size)) state.auditor.receipts.push(p);
+      if (!state.auditor.receipts.some((x) => x.seq === p.seq && x.size === p.size)) state.auditor.receipts.push(p);
       refresh();
       return;
     }
     if (del) {
-      act(() => be.attacker.remove(Number(del)));
+      act(() => be.attacker.remove(Number(del), state.smart));
       return;
     }
     if (ev.target.tagName === 'INPUT') return;
@@ -480,14 +500,14 @@ function wire() {
   ledger.addEventListener('change', (ev) => {
     const input = ev.target;
     if (!input.classList.contains('tamper')) return;
-    act(() => be.attacker.edit(Number(input.dataset.seq), input.dataset.field, input.value, state.smart));
+    act(() => be.attacker.editEntry(Number(input.dataset.seq), input.value, state.smart));
   });
 
   $('#checkpoint').addEventListener('click', () => {
     const r = state.result;
-    if (!r.entries.length) return;
-    if (!state.auditor.checkpoints.some((c) => c.size === r.leaves.length && c.root === r.root)) {
-      state.auditor.checkpoints.push({ size: r.leaves.length, root: r.root });
+    if (!r.size) return;
+    if (!state.auditor.checkpoints.some((c) => c.size === r.size)) {
+      state.auditor.checkpoints.push({ size: r.size, peaks: r.peaks });
     }
     refresh();
   });
@@ -532,7 +552,7 @@ window.demo = { state, refresh, importRecords, importFiles, generateCases };
 (async function main() {
   try {
     state.be = await createBackend(window.initSqlJs, 'vendor/');
-    $('#backendKind').textContent = `backend: ${state.be.kind} · SQLite ${state.be.sqliteVersion()}`;
+    $('#backendKind').textContent = `SQLite ${state.be.sqliteVersion()} · ledger ${state.be.ledgerVersion()} (WebAssembly)`;
     seed();
     wire();
     refresh();

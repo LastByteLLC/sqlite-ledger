@@ -70,7 +70,7 @@
   #ledgerTable tr.bad td { background: var(--bad-bg); }
   .mono { font-family: var(--mono); font-size: 12.5px; }
   .op { display: inline-block; width: 20px; text-align: center; border-radius: 4px; font: 600 12px var(--mono); padding: 1px 0; }
-  .op.I { background: var(--ok-bg); color: var(--ok); } .op.U { background: var(--path-bg); color: var(--path); } .op.D { background: var(--bad-bg); color: var(--bad); }
+  .op.I { background: var(--ok-bg); color: var(--ok); } .op.U { background: var(--path-bg); color: var(--path); } .op.D { background: var(--bad-bg); color: var(--bad); } .op.T, .op.K, .op.S, .op.R, .op.E, .op.L { background: #eef0f4; color: var(--muted); }
   #treeWrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px; min-height: 120px; }
   #treeWrap svg { display: block; margin: 0 auto; }
   .n rect { fill: var(--ok-bg); stroke: var(--ok); stroke-width: 1; }
@@ -78,13 +78,14 @@
   .n.path rect { fill: var(--path-bg); stroke: var(--path); stroke-width: 2; } .n.path text { fill: var(--path); }
   .n.sib rect { fill: var(--sib-bg); stroke: var(--sib); stroke-width: 2; stroke-dasharray: 4 2; } .n.sib text { fill: var(--sib); }
   .n.bad rect { fill: var(--bad-bg); stroke: var(--bad); stroke-width: 2; } .n.bad text { fill: var(--bad); }
+  .n.peak rect { stroke-width: 3; }
   .edge { stroke: #c3cad6; stroke-width: 1; } .edge.bad { stroke: var(--bad); stroke-width: 2; } .edge.path { stroke: var(--path); stroke-width: 2; }
   .leaflabel { font: 11px var(--mono); fill: var(--muted); text-anchor: middle; }
   .rootlabel { font: 600 12px system-ui, sans-serif; fill: var(--muted); text-anchor: middle; }
   .legend { display: flex; gap: 14px; font-size: 12.5px; color: var(--muted); margin-top: 8px; flex-wrap: wrap; }
   .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; border: 2px solid; vertical-align: -2px; margin-right: 4px; }
-  #proof { margin-top: 10px; font-size: 14px; }
-  #proof .hashes { font: 12.5px/1.5 var(--mono); color: var(--muted); margin: 6px 0; word-break: break-all; }
+  #proof, #peaks { margin-top: 10px; font-size: 14px; }
+  #proof .hashes, #peaks .hashes { font: 12.5px/1.5 var(--mono); color: var(--muted); margin: 6px 0; word-break: break-all; }
   .list { list-style: none; margin: 8px 0 0; padding: 0; font-size: 14px; }
   .list li { padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; margin-bottom: 6px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
   .list li.bad { background: var(--bad-bg); border-color: #f1bbb5; }
@@ -109,7 +110,7 @@
 <main>
   <section id="appPanel">
     <h2>Application database</h2>
-    <p class="hint">Surgical case logs (synthetic). Edit a cell, add or delete a case, or drop a CSV or JSON file here to import. Every change is logged by a trigger.</p>
+    <p class="hint">Surgical case logs (synthetic), in SQLite compiled to WebAssembly with the ledger extension built in. Edit a cell, add or delete a case, run SQL, or drop a CSV or JSON file here. Every change to a tracked table is logged by the extension's triggers. In attacker mode, cell edits bypass the ledger.</p>
     <div class="tabs" id="tabs"></div>
     <div id="grid" class="xscroll"></div>
     <div class="row">
@@ -126,24 +127,25 @@
   </section>
 
   <section id="treePanel">
-    <h2>Merkle tree over the ledger</h2>
-    <p class="hint">Each leaf is the hash of one ledger entry. Parents hash their two children. The single root at the top commits to the whole history.</p>
+    <h2>Merkle mountain range over the ledger</h2>
+    <p class="hint">Each leaf hashes one ledger entry with its position. Parents hash their two children. The ledger is a row of perfect trees; their tops, the peaks, together commit to the whole history. Leaves come from <span class="mono">_ledger</span>, parents from <span class="mono">_ledger_mmr</span>.</p>
     <div id="treeWrap"></div>
     <div class="legend">
-      <span><span class="sw" style="background:var(--ok-bg);border-color:var(--ok)"></span>verified</span>
+      <span><span class="sw" style="background:var(--ok-bg);border-color:var(--ok)"></span>matches its children</span>
       <span><span class="sw" style="background:var(--path-bg);border-color:var(--path)"></span>selected entry's path</span>
       <span><span class="sw" style="background:var(--sib-bg);border-color:var(--sib)"></span>proof hashes</span>
       <span><span class="sw" style="background:var(--bad-bg);border-color:var(--bad)"></span>tampered</span>
     </div>
+    <div id="peaks"></div>
     <div id="proof"></div>
   </section>
 
   <section id="ledgerPanel">
     <h2>Ledger <span class="mono">(_ledger table, inside the database)</span></h2>
-    <p class="hint">Append-only through SQL. Click an entry to see its proof.</p>
+    <p class="hint">Append-only through SQL: deterministic CBOR entries, decoded with <span class="mono">ledger_changes()</span> and <span class="mono">ledger_entry_json()</span>. Transactions (T), tracking (K) and schema changes (S) are entries too. Click an entry to see its proof. In attacker mode, edit an entry's JSON to rewrite its bytes.</p>
     <div class="row attackOnly" style="margin:0 0 10px">
-      <strong style="color:var(--bad)">Attacker has write access to the file.</strong>
-      <label class="switch" style="font-weight:400"><input type="checkbox" id="smart"> Also recompute the stored hash (careful attacker)</label>
+      <strong style="color:var(--bad)">Attacker has write access to the file, and plain SQLite without the extension.</strong>
+      <label class="switch" style="font-weight:400"><input type="checkbox" id="smart"> Careful attacker: rebuild the tree after an edit, and delete cuts the log from that entry on</label>
     </div>
     <div class="scroll" id="ledgerScroll">
       <table id="ledgerTable">
@@ -155,7 +157,7 @@
 
   <section id="auditorPanel">
     <h2>Auditor <span class="mono">(kept outside the database)</span></h2>
-    <p class="hint">The database owner cannot change what is stored here. A checkpoint is one 32-byte root. A receipt is one entry plus its proof.</p>
+    <p class="hint">The database owner cannot change what is stored here. A checkpoint is the size and peaks. A receipt is one entry with its proof and peaks. Each is checked with <span class="mono">ledger_verify_consistency()</span>: is today's ledger an append-only extension of the one they saw?</p>
     <div class="row" style="margin-top:0">
       <button class="primary" id="checkpoint">Publish checkpoint</button>
       <span class="hint" style="margin:0">Save a receipt with the button on any ledger entry.</span>

@@ -1,62 +1,60 @@
 // Usage: node demo/merkle.test.mjs
+// The fixture is a 13-entry ledger the extension wrote (_ledger.entry, _ledger_mmr, ledger_peaks()).
 import { createHash } from 'node:crypto';
-import {
-  sha256, toHex, leafHash, nodeHash, merkleRoot, inclusionProof, verifyInclusion, EMPTY_ROOT,
-} from './merkle.js';
+import { sha256, toHex, fromHex, buildMmr } from './merkle.js';
 
 let failures = 0;
 const check = (cond, label) => {
   console.log((cond ? 'ok   ' : 'FAIL ') + label);
   if (!cond) failures++;
 };
-const ref = (buf) => createHash('sha256').update(buf).digest('hex');
 
-// SHA-256 against Node's implementation, across padding boundaries.
 let shaOk = true;
 for (const len of [0, 1, 3, 55, 56, 57, 63, 64, 65, 119, 120, 128, 1000, 5000]) {
   const buf = Uint8Array.from({ length: len }, (_, i) => (i * 131 + len) & 0xff);
-  if (toHex(sha256(buf)) !== ref(buf)) shaOk = false;
+  if (toHex(sha256(buf)) !== createHash('sha256').update(buf).digest('hex')) shaOk = false;
 }
 check(shaOk, 'sha256 matches node:crypto for 14 lengths');
 
-check(EMPTY_ROOT === 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'empty tree root');
-check(leafHash('') === '6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d',
-  'RFC 6962 leaf hash of the empty string');
-check(leafHash('héllo ✓') === ref(Buffer.concat([Buffer.from([0]), Buffer.from('héllo ✓', 'utf8')])),
-  'leaf hash uses UTF-8 with a 0x00 prefix');
+const entries = [
+  '8300018282686572617361626C65F48269726F775F696E646578F4',
+  '82081B000001A271B0C42A',
+  '84050161747835435245415445205441424C45207428696420494E5445474552205052494D415259204B45592C206120544558542C206220494E5429',
+  '840101810183016370726501',
+  '82081B000001A271B0C42B',
+  '83047829435245415445205441424C45207628696420494E5445474552205052494D415259204B45592C2078298184657461626C656176F67829435245415445205441424C45207628696420494E5445474552205052494D415259204B45592C207829',
+  '82081B000001A271B0C42B',
+  '840101810283026568656C6C6F05',
+  '84010181038303617707',
+  '82081B000001A271B0C42B',
+  '850201810102828163707265816548454C4C4F',
+  '82081B000001A271B0C42B',
+  '840301810283026568656C6C6F05',
+].map((h) => fromHex(h.toLowerCase()));
+const stored = new Map(Object.entries({
+  2: '545AA47A1B8FE742DDF8DFF1FC28165FC72474A4EE06F1EC13D69C329D3F7E62',
+  5: '576ED2983CF53C85F1325F6DEE3D73E56CF8C47435B6E76D5954E2AFD4085005',
+  6: 'A7B0986681881E2C4FD032F69C25C1F4EC979ED34B7A591DB6EFAA681DF552D4',
+  9: '49068ED8AC1320018D0632DCF8C8E329915CAB3E8EE1C82219D7F4A5B9D3F3A9',
+  12: 'A3E33CB83E7CB8E262C7C8A6A5CCCEA878AC439B093509F1163457FC86867212',
+  13: 'B95DB5AE064DFB09657F853EE17B5B723DB26D6DD02ECC53ED84BC20BC19668A',
+  14: '73256503708489B6850FBE44C80CE36DAE8CD055D17A75B55BB103F10CCF723A',
+  17: 'A12B60DC672163407FD22B896DF3322419F8B68007D2ECF1D74DFFD7539392C2',
+  20: 'B219AC920D559A4186A4C0780CC765BEBEDE4277444E1C0B7071642A34B91251',
+  21: '14CD27974067F6D8AF84453F181EA928FF8E79EAB55A27F3085DD07836008E28',
+}).map(([k, v]) => [Number(k), v.toLowerCase()]));
+const peaks = '73256503708489B6850FBE44C80CE36DAE8CD055D17A75B55BB103F10CCF723A14CD27974067F6D8AF84453F181EA928FF8E79EAB55A27F3085DD07836008E28C0F99E1B6E2A5CB1EF28B3016D257C69B19AA5FA4D7467C2B86E311422D49E71'.toLowerCase();
 
-const a = leafHash('a');
-const b = leafHash('b');
-const c = leafHash('c');
-check(merkleRoot([a]) === a, 'one leaf: root is the leaf');
-check(merkleRoot([a, b]) === nodeHash(a, b), 'two leaves');
-check(merkleRoot([a, b, c]) === nodeHash(nodeHash(a, b), c), 'three leaves split 2 + 1');
+const built = buildMmr(entries, stored);
+check(built.nodes.length === 23, '13 leaves make 23 nodes');
+check(built.peaks.map((p) => p.hash).join('') === peaks, 'peaks match ledger_peaks()');
+check(built.nodes.every((n) => !n.bad), 'stored interior nodes match their children');
+check(toHex(fromHex(stored.get(21))) === buildMmr(entries, new Map(), true).nodes[21].hash, 'rebuild computes stored hashes');
 
-// Every proof verifies, and fails for a wrong leaf, index or root.
-let proofsOk = true;
-let rejectsOk = true;
-let maxProof = 0;
-for (let n = 1; n <= 70; n++) {
-  const leaves = Array.from({ length: n }, (_, i) => leafHash(`entry-${n}-${i}`));
-  const root = merkleRoot(leaves);
-  for (let i = 0; i < n; i++) {
-    const proof = inclusionProof(i, leaves);
-    maxProof = Math.max(maxProof, proof.length);
-    if (!verifyInclusion(i, n, leaves[i], proof, root)) proofsOk = false;
-    if (verifyInclusion(i, n, leafHash('forged'), proof, root)) rejectsOk = false;
-    if (n > 1 && verifyInclusion((i + 1) % n, n, leaves[i], proof, root)) rejectsOk = false;
-    if (verifyInclusion(i, n, leaves[i], proof, leafHash('other root'))) rejectsOk = false;
-  }
-}
-check(proofsOk, 'all inclusion proofs verify for n = 1..70');
-check(rejectsOk, 'forged leaf, wrong index and wrong root are rejected');
-check(maxProof === 7, `proof length is at most ceil(log2 70) = 7 (got ${maxProof})`);
+const tampered = entries.slice();
+tampered[7] = Uint8Array.from(tampered[7], (b, i) => (i === 8 ? b ^ 1 : b));
+const bad = buildMmr(tampered, stored).nodes.filter((n) => n.bad).map((n) => n.index);
+check(bad.join() === '12', 'a changed entry breaks only its parent (node 12)');
 
-// Changing one leaf changes the root.
-const base = Array.from({ length: 9 }, (_, i) => leafHash(`x${i}`));
-const changed = base.slice();
-changed[4] = leafHash('tampered');
-check(merkleRoot(base) !== merkleRoot(changed), 'changing one leaf changes the root');
-
-console.log(`\n${failures} failure(s)`);
+console.log(failures ? `${failures} failed` : 'all passed');
 process.exit(failures ? 1 : 0);

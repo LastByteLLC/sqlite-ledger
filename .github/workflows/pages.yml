@@ -1,0 +1,52 @@
+name: Demo
+
+# Builds the browser demo (sql.js with the extension compiled in) and publishes it to
+# GitHub Pages. One-time setup: Settings > Pages > Source: GitHub Actions.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+env:
+  EMSDK_VERSION: "7.0.5"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+      - run: sh demo/build.sh
+      - run: node demo/merkle.test.mjs && node demo/backend.test.mjs
+      - name: Assemble site
+        run: |
+          mkdir -p _site/vendor
+          cp demo/index.html demo/app.js demo/backend.js demo/merkle.js demo/sample_case_logs.csv _site/
+          cp demo/vendor/sql-wasm.js demo/vendor/sql-wasm.wasm demo/vendor/LICENSE _site/vendor/
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5

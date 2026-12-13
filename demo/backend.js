@@ -1,257 +1,225 @@
-// Ledger backend used by the demo page.
-//
-// STAND-IN: this file implements the ledger in JavaScript on top of stock
-// SQLite (sql.js, SQLite compiled to WebAssembly). The page only talks to the
-// object returned by createBackend(), so swapping in the real extension means
-// replacing this file and nothing else. Each method notes the SQL call it
-// stands in for (names follow the README's planned API; root/proof are the
-// Merkle additions and are proposals).
-//
-//   track(tbl)      SELECT ledger_track('tbl')
-//   verify(aud)     SELECT ledger_verify()          + checks against roots held outside
-//   root()          SELECT ledger_root()            (ledger_head() in the README)
-//   proof(seq)      SELECT ledger_proof(seq)
-//
-// The triggers and the _ledger table are plain SQL and would be identical with
-// the C extension. Only ledger_leaf_hash() and the tree code would move to C.
+// The demo's database: sql.js rebuilt with the ledger extension compiled into SQLite
+// (demo/build.sh). Every tracked change, proof and check below is the extension's own
+// SQL; the page adds no ledger logic of its own. merkle.js only lays out the tree.
 
-import { leafHash, merkleRoot, inclusionProof, buildTree } from './merkle.js';
+import { toHex, fromHex, buildMmr } from './merkle.js';
 
-const TS = `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
-
-const TABLE = `
-CREATE TABLE IF NOT EXISTS _ledger (
-    seq     INTEGER PRIMARY KEY,
-    ts      TEXT NOT NULL,
-    tbl     TEXT NOT NULL,
-    op      TEXT NOT NULL CHECK (op IN ('I', 'U', 'D')),
-    row_key TEXT NOT NULL,
-    old     TEXT,
-    new     TEXT,
-    hash    TEXT NOT NULL CHECK (length(hash) = 64)
-);`;
-
-const GUARD_UPDATE = `
-CREATE TRIGGER IF NOT EXISTS _ledger_no_update BEFORE UPDATE ON _ledger
-BEGIN SELECT RAISE(ABORT, '_ledger is append-only'); END;`;
-
-const GUARD_DELETE = `
-CREATE TRIGGER IF NOT EXISTS _ledger_no_delete BEFORE DELETE ON _ledger
-BEGIN SELECT RAISE(ABORT, '_ledger is append-only'); END;`;
-
-// Canonical form of an entry. '' || x strips SQLite's JSON subtype so the
-// three JSON columns are always embedded as plain strings.
-const canon = (p = '') =>
-  `ledger_leaf_hash(json_array(${p}seq, ${p}ts, ${p}tbl, ${p}op, '' || ${p}row_key, '' || ${p}old, '' || ${p}new))`;
-
+const TYPES = ['init', 'insert', 'update', 'delete', 'schema', 'track', 'untrack', 'rewind', 'txn', 'erase'];
+const DDL = /^\s*(create|alter|drop)\b/i;
 const qid = (id) => '"' + String(id).replace(/"/g, '""') + '"';
-const qstr = (s) => "'" + String(s).replace(/'/g, "''") + "'";
+const split32 = (bytes) => Array.from({ length: bytes.length / 32 }, (_, i) => toHex(bytes.subarray(i * 32, i * 32 + 32)));
+
+// Deterministic CBOR for what entry JSON holds (arrays, integers, text, null, booleans).
+// The attacker uses it to write an edited entry back.
+const utf8 = new TextEncoder();
+function cbor(v, out = []) {
+  const head = (major, n) => {
+    const m = major << 5;
+    if (n < 24) out.push(m | n);
+    else if (n < 0x100) out.push(m | 24, n);
+    else if (n < 0x10000) out.push(m | 25, n >> 8, n & 255);
+    else if (n < 0x100000000) out.push(m | 26, n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255);
+    else {
+      out.push(m | 27);
+      for (let s = 56n; s >= 0n; s -= 8n) out.push(Number((BigInt(n) >> s) & 255n));
+    }
+  };
+  if (v === null) out.push(0xf6);
+  else if (v === false) out.push(0xf4);
+  else if (v === true) out.push(0xf5);
+  else if (Number.isSafeInteger(v)) v >= 0 ? head(0, v) : head(1, -1 - v);
+  else if (typeof v === 'string') {
+    const b = utf8.encode(v);
+    head(3, b.length);
+    out.push(...b);
+  } else if (Array.isArray(v)) {
+    head(4, v.length);
+    v.forEach((x) => cbor(x, out));
+  } else throw new Error(`can't encode ${JSON.stringify(v)}`);
+  return out;
+}
 
 export async function createBackend(initSqlJs, wasmDir = 'vendor/') {
   const SQL = await initSqlJs({ locateFile: (f) => wasmDir + f });
   let db = null;
 
-  const all = (sql, params) => {
-    const res = db.exec(sql, params);
+  const all = (sql, params, d = db) => {
+    const res = d.exec(sql, params);
     if (!res.length) return [];
     const { columns, values } = res[0];
     return values.map((v) => Object.fromEntries(columns.map((c, i) => [c, v[i]])));
   };
-
-  function open() {
+  const one = (sql, params) => db.exec(sql, params)[0]?.values[0][0];
+  const open = (bytes) => {
     if (db) db.close();
-    db = new SQL.Database();
-    db.create_function('ledger_leaf_hash', (text) => (text == null ? null : leafHash(String(text))));
-    // Without this, INSERT OR REPLACE removes the old row without firing the delete trigger.
-    db.run('PRAGMA recursive_triggers = ON');
-    db.run(TABLE + GUARD_UPDATE + GUARD_DELETE);
-  }
+    db = new SQL.Database(bytes);
+  };
+  const hasLedger = () => !!one(`SELECT 1 FROM sqlite_master WHERE name = '_ledger'`);
 
   function tables() {
     return all(
-      `SELECT name FROM sqlite_master
-       WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_' AND name <> '_ledger'
-       ORDER BY rowid`,
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+       AND name NOT LIKE '\\_ledger%' ESCAPE '\\' ORDER BY rowid`,
     ).map((r) => r.name);
   }
+  const columns = (tbl) => all(`PRAGMA table_info(${qid(tbl)})`);
+  const rows = (tbl) => db.exec(`SELECT rowid AS __rowid, * FROM ${qid(tbl)}`)[0] || { columns: [], values: [] };
+  const tracked = () =>
+    hasLedger() ? all('SELECT name FROM _ledger_tables WHERE active = 1').map((r) => r.name) : [];
 
-  function columns(tbl) {
-    return all(`PRAGMA table_info(${qid(tbl)})`);
-  }
-
-  function isTracked(tbl) {
-    return all(`SELECT 1 AS x FROM sqlite_master WHERE type = 'trigger' AND name = ?`, [`_ledger_${tbl}_ai`])
-      .length > 0;
-  }
-
-  function track(tbl) {
-    const cols = columns(tbl);
-    if (!cols.length) throw new Error(`no such table: ${tbl}`);
-    const pk = cols.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk);
-    const val = (ref, c) =>
-      `CASE typeof(${ref}.${qid(c.name)}) WHEN 'blob' THEN hex(${ref}.${qid(c.name)}) ELSE ${ref}.${qid(c.name)} END`;
-    const obj = (ref) => `'' || json_object(${cols.map((c) => `${qstr(c.name)}, ${val(ref, c)}`).join(', ')})`;
-    const key = (ref) =>
-      pk.length ? `'' || json_array(${pk.map((c) => val(ref, c)).join(', ')})` : `'' || json_array(${ref}.rowid)`;
-
-    const trigger = (suffix, event, op, keyRef, oldExpr, newExpr) => `
-CREATE TRIGGER IF NOT EXISTS ${qid(`_ledger_${tbl}_${suffix}`)} AFTER ${event} ON ${qid(tbl)}
-BEGIN
-    INSERT INTO _ledger (seq, ts, tbl, op, row_key, old, new, hash)
-    SELECT e.seq, e.ts, e.tbl, e.op, e.row_key, e.old, e.new, ${canon('e.')}
-    FROM (
-        SELECT (SELECT COALESCE(MAX(seq), 0) + 1 FROM _ledger) AS seq,
-               ${TS} AS ts,
-               ${qstr(tbl)} AS tbl,
-               ${qstr(op)} AS op,
-               ${key(keyRef)} AS row_key,
-               ${oldExpr} AS old,
-               ${newExpr} AS new
-    ) AS e;
-END;`;
-
-    db.run(
-      trigger('ai', 'INSERT', 'I', 'NEW', 'NULL', obj('NEW')) +
-        trigger('au', 'UPDATE', 'U', 'OLD', obj('OLD'), obj('NEW')) +
-        trigger('ad', 'DELETE', 'D', 'OLD', obj('OLD'), 'NULL'),
-    );
-  }
-
-  function trackAll() {
-    for (const t of tables()) if (!isTracked(t)) track(t);
-  }
-
-  // Runs application SQL. New tables are tracked automatically.
+  // Application SQL. Once a ledger exists, schema changes must go through ledger_exec.
+  // Tables it creates are tracked; a table without a PRIMARY KEY can't be, and says so.
   function run(sql, params) {
-    const res = db.exec(sql, params);
-    trackAll();
+    const before = new Set(tables());
+    const res = DDL.test(sql) && hasLedger() ? (db.run('SELECT ledger_exec(?)', [sql]), []) : db.exec(sql, params);
+    for (const t of tables()) if (!before.has(t)) db.run('SELECT ledger_track(?)', [t]);
     return res;
   }
 
-  function rows(tbl) {
-    return db.exec(`SELECT rowid AS __rowid, * FROM ${qid(tbl)}`)[0] || { columns: [], values: [] };
-  }
-
+  // Every entry, decoded: { seq, entry (bytes), json, type, ts, tbl, key, old, new }.
   function entries() {
-    return all(`SELECT seq, ts, tbl, op, row_key, old, new, hash, ${canon()} AS expect FROM _ledger ORDER BY seq`);
-  }
-
-  function root() {
-    return merkleRoot(entries().map((e) => e.expect));
+    if (!hasLedger()) return [];
+    const changes = new Map();
+    try {
+      for (const c of all('SELECT seq, tbl, key, old, new FROM ledger_changes(0)')) changes.set(c.seq, c);
+    } catch {
+      // An entry an attacker broke can't be decoded; the list still shows the rest.
+    }
+    let ts = null;
+    return all('SELECT seq, entry FROM _ledger ORDER BY seq').map(({ seq, entry }) => {
+      let json = null;
+      try {
+        json = JSON.parse(one('SELECT ledger_entry_json(?)', [entry]));
+      } catch {
+        // undecodable
+      }
+      const type = json ? TYPES[json[0]] ?? String(json[0]) : '?';
+      if (type === 'txn') ts = json[1];
+      const c = changes.get(seq) || {};
+      return { seq, entry, json, type, ts, tbl: c.tbl ?? null, key: c.key ?? null, old: c.old ?? null, new: c.new ?? null };
+    });
   }
 
   function proof(seq) {
-    const list = entries();
-    const index = list.findIndex((e) => e.seq === seq);
-    if (index < 0) return null;
-    const leaves = list.map((e) => e.expect);
-    return {
-      seq,
-      index,
-      size: leaves.length,
-      leaf: leaves[index],
-      proof: inclusionProof(index, leaves),
-      root: merkleRoot(leaves),
-    };
+    const size = one('SELECT ledger_size()');
+    const [[bytes, path, peaks]] = db.exec(
+      'SELECT l.entry, ledger_prove(?1, ?2), ledger_peaks() FROM _ledger l WHERE l.seq = ?1',
+      [seq, size],
+    )[0].values;
+    const ok = one('SELECT ledger_verify_inclusion(?, ?, ?, ?, ?)', [bytes, seq, size, path, peaks]) === 1;
+    return { seq, size, entry: toHex(bytes), proof: split32(path), peaks: split32(peaks), ok };
   }
 
-  // Full check. `auditor` holds what was published outside the database:
-  // checkpoints [{ size, root }] and receipts [{ seq, index, size, leaf, root }].
+  // Is the ledger now an append-only extension of the one with these peaks?
+  function consistent(size, oldSize, peaks) {
+    if (oldSize > size) return false;
+    try {
+      return (
+        one('SELECT ledger_verify_consistency(?1, ?2, ledger_consistency(?1, ?2), ?3, ledger_peaks())', [
+          oldSize,
+          size,
+          fromHex(peaks.join('')),
+        ]) === 1
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  // ledger_check() plus what the auditor holds outside the database:
+  // checkpoints [{ size, peaks }] and receipts (from proof()).
   function verify(auditor = { checkpoints: [], receipts: [] }) {
     const list = entries();
-    const leaves = list.map((e) => e.expect);
-    const bad = new Set();
-    const problems = [];
-
-    list.forEach((e, i) => {
-      if (e.hash !== e.expect) {
-        bad.add(i);
-        problems.push(`Entry #${e.seq}: content does not match its stored hash.`);
+    const size = list.length ? one('SELECT ledger_size()') : 0;
+    let problems = [];
+    if (hasLedger()) {
+      try {
+        problems = JSON.parse(one('SELECT ledger_check()'));
+      } catch (err) {
+        problems = [{ check: 'check', seq: null, detail: err.message }];
       }
-    });
-    list.forEach((e, i) => {
-      if (e.seq !== i + 1 && !problems.some((p) => p.startsWith('Sequence'))) {
-        problems.push(`Sequence gap: expected #${i + 1}, found #${e.seq}. An entry was removed.`);
-      }
-    });
+    }
+    const stored = new Map(all(hasLedger() ? 'SELECT idx, hash FROM _ledger_mmr' : 'SELECT 1 WHERE 0').map((r) => [r.idx, toHex(r.hash)]));
+    const mmr = buildMmr(list.map((e) => e.entry), stored);
+    const peaks = size ? split32(one('SELECT ledger_peaks()')) : [];
 
-    const rootOf = (size) => (size <= leaves.length ? merkleRoot(leaves.slice(0, size)) : null);
-
-    const checkpoints = auditor.checkpoints.map((c) => {
-      const now = rootOf(c.size);
-      const ok = now === c.root;
-      if (!ok) {
-        problems.push(
-          now === null
-            ? `Checkpoint at ${c.size} entries: the ledger now has only ${leaves.length}. Entries were removed.`
-            : `Checkpoint at ${c.size} entries: published root no longer matches. History was rewritten.`,
-        );
-      }
-      return { ...c, ok };
-    });
-
+    const checkpoints = auditor.checkpoints.map((c) => ({ ...c, ok: consistent(size, c.size, c.peaks) }));
     const receipts = auditor.receipts.map((r) => {
-      const entry = list[r.index];
-      let status = 'ok';
-      if (!entry || entry.seq !== r.seq || leaves[r.index] !== r.leaf) status = 'altered';
-      else if (rootOf(r.size) !== r.root) status = 'history';
-      if (status === 'altered') {
-        if (r.index < leaves.length) bad.add(r.index);
-        problems.push(`Receipt for #${r.seq}: the entry in the database is no longer the one that was issued.`);
-      } else if (status === 'history') {
-        problems.push(`Receipt for #${r.seq}: entry unchanged, but other history around it was rewritten.`);
-      }
+      const now = list.find((e) => e.seq === r.seq);
+      const status = !now || toHex(now.entry) !== r.entry ? 'altered' : consistent(size, r.size, r.peaks) ? 'ok' : 'history';
       return { ...r, status };
     });
-
-    return {
-      ok: problems.length === 0,
-      problems,
-      entries: list,
-      leaves,
-      root: merkleRoot(leaves),
-      tree: buildTree(leaves),
-      bad: [...bad],
-      checkpoints,
-      receipts,
-    };
+    for (const c of checkpoints) if (!c.ok) problems.push({ check: 'checkpoint', seq: null, detail: `the checkpoint at ${c.size} entries is not a prefix of this ledger: history was rewritten or removed` });
+    for (const r of receipts) {
+      if (r.status === 'altered') problems.push({ check: 'receipt', seq: r.seq, detail: 'the entry is no longer the one the receipt was issued for' });
+      if (r.status === 'history') problems.push({ check: 'receipt', seq: r.seq, detail: 'the entry is unchanged, but history around it was rewritten' });
+    }
+    return { ok: problems.length === 0, problems, entries: list, size, peaks, mmr, checkpoints, receipts };
   }
 
-  // What someone with write access to the database file could do: remove the
-  // guard, change history, put the guard back.
+  // Someone with write access to the file and plain SQLite (no extension): drop the
+  // triggers in the way, change the file, put the triggers back.
+  function asAttacker(fn) {
+    const bytes = db.export();
+    db.run('SELECT demo_extension(0)');
+    let raw;
+    try {
+      raw = new SQL.Database(bytes);
+    } finally {
+      db.run('SELECT demo_extension(1)');
+    }
+    try {
+      const triggers = all(`SELECT sql FROM sqlite_master WHERE type = 'trigger'`, [], raw);
+      for (const t of all(`SELECT name FROM sqlite_master WHERE type = 'trigger'`, [], raw)) raw.run(`DROP TRIGGER ${qid(t.name)}`);
+      fn(raw);
+      for (const t of triggers) raw.run(t.sql);
+      open(raw.export());
+    } finally {
+      raw.close();
+    }
+  }
+  const rebuildTree = (raw) => {
+    const list = all('SELECT entry FROM _ledger ORDER BY seq', [], raw).map((r) => r.entry);
+    raw.run('DELETE FROM _ledger_mmr');
+    for (const n of buildMmr(list, new Map(), true).nodes) {
+      if (n.left) raw.run('INSERT INTO _ledger_mmr (idx, hash) VALUES (?, ?)', [n.index, fromHex(n.hash)]);
+    }
+  };
   const attacker = {
-    edit(seq, field, value, recomputeHash) {
-      if (field !== 'old' && field !== 'new') throw new Error('field must be old or new');
-      db.run('DROP TRIGGER IF EXISTS _ledger_no_update');
-      try {
-        db.run(`UPDATE _ledger SET ${field} = ? WHERE seq = ?`, [value, seq]);
-        if (recomputeHash) db.run(`UPDATE _ledger SET hash = ${canon()} WHERE seq = ?`, [seq]);
-      } finally {
-        db.run(GUARD_UPDATE);
-      }
+    editRow(tbl, rowid, col, value) {
+      asAttacker((raw) => raw.run(`UPDATE ${qid(tbl)} SET ${qid(col)} = ? WHERE rowid = ?`, [value, rowid]));
     },
-    remove(seq) {
-      db.run('DROP TRIGGER IF EXISTS _ledger_no_delete');
-      try {
-        db.run('DELETE FROM _ledger WHERE seq = ?', [seq]);
-      } finally {
-        db.run(GUARD_DELETE);
-      }
+    editEntry(seq, text, rebuild) {
+      const [{ entry }] = all('SELECT entry FROM _ledger WHERE seq = ?', [seq]);
+      const before = JSON.parse(one('SELECT ledger_entry_json(?)', [entry]));
+      if (toHex(cbor(before)) !== toHex(entry)) throw new Error(`entry ${seq} holds values this editor can't write back`);
+      const bytes = Uint8Array.from(cbor(JSON.parse(text)));
+      asAttacker((raw) => {
+        raw.run('UPDATE _ledger SET entry = ? WHERE seq = ?', [bytes, seq]);
+        if (rebuild) rebuildTree(raw);
+      });
+    },
+    // Careful attacker: cut the log at seq and rebuild the tree, so it looks whole.
+    remove(seq, rebuild) {
+      asAttacker((raw) => {
+        raw.run(rebuild ? 'DELETE FROM _ledger WHERE seq >= ?' : 'DELETE FROM _ledger WHERE seq = ?', [seq]);
+        if (rebuild) rebuildTree(raw);
+      });
     },
   };
 
   open();
   return {
-    kind: 'stand-in (sql.js + JavaScript)',
-    sqliteVersion: () => all('SELECT sqlite_version() AS v')[0].v,
-    reset: open,
+    kind: 'sql.js + sqlite-ledger',
+    sqliteVersion: () => one('SELECT sqlite_version()'),
+    ledgerVersion: () => one('SELECT ledger_version()'),
+    reset: () => open(),
     run,
     tables,
+    tracked,
     columns,
     rows,
-    track,
     entries,
-    root,
     proof,
     verify,
     attacker,

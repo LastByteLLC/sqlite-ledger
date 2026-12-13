@@ -176,6 +176,22 @@ The sources use only C11 and the standard library, with no threads, file I/O or 
 calls, so they should also build with Emscripten, though CI does not test that. Set `WASI_SDK` to the wasi-sdk install path (default
 `/opt/wasi-sdk`); CI uses wasi-sdk 35.
 
+
+### Browser demo
+
+`demo/` is a page that runs the extension in the browser: sql.js rebuilt with the extension
+compiled into SQLite. It edits a tracked table, draws the MMR from `_ledger` and `_ledger_mmr`,
+shows proofs, and plays an attacker who edits the file with plain SQLite.
+
+```sh
+sh demo/build.sh                     # needs emcc; writes demo/vendor/sql-wasm.{js,wasm}
+node demo/merkle.test.mjs && node demo/backend.test.mjs
+python3 -m http.server -d demo 8000  # from the repo root; then open http://localhost:8000
+```
+
+Pushes to `main` publish it to GitHub Pages (`.github/workflows/pages.yml`), once Settings >
+Pages > Source is set to GitHub Actions.
+
 ## Dependencies
 
 All dependencies are copied into `vendor/`, so there is nothing to install apart from SQLite.

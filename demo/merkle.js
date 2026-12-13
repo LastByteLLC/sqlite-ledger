@@ -1,13 +1,12 @@
-// SHA-256 and an RFC 6962 style Merkle tree (the scheme Certificate
-// Transparency uses). Synchronous on purpose: SQLite calls the hash from
-// inside triggers, and WebCrypto is async.
+// SHA-256 and the ledger's MMR (draft-ietf-scitt-receipts-mmr-profile, MMR_SHA256;
+// see docs/FORMAT.md). The extension does the real work in SQL; the page uses this
+// only to lay out and colour the tree, and to rebuild it as the "careful attacker".
 //
-// Leaf hash  = SHA-256(0x00 || entry bytes)
-// Node hash  = SHA-256(0x01 || left || right)
-// A tree of n leaves splits at k = the largest power of two smaller than n.
+// Nodes are numbered 0, 1, 2, ... in postorder; pos = index + 1, as 8 bytes big-endian.
+// leaf = SHA-256(0x00 || pos || SHA-256("") || SHA-256(entry))
+// node = SHA-256(pos || left || right)
 
 const rotr = (x, n) => (x >>> n) | (x << (32 - n));
-
 function primes(count) {
   const out = [];
   for (let n = 2; out.length < count; n++) {
@@ -81,85 +80,51 @@ export function fromHex(hex) {
   return out;
 }
 
-const utf8 = new TextEncoder();
+const EMPTY = sha256(new Uint8Array(0));
 
-export function leafHash(text) {
-  const body = utf8.encode(text);
-  const buf = new Uint8Array(body.length + 1);
-  buf[0] = 0x00;
-  buf.set(body, 1);
+function be64(pos) {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, BigInt(pos));
+  return b;
+}
+
+export function leafHash(index, entry) {
+  const buf = new Uint8Array(73);
+  buf.set(be64(index + 1), 1);
+  buf.set(EMPTY, 9);
+  buf.set(sha256(entry), 41);
   return toHex(sha256(buf));
 }
 
-export function nodeHash(leftHex, rightHex) {
-  const buf = new Uint8Array(65);
-  buf[0] = 0x01;
-  buf.set(fromHex(leftHex), 1);
-  buf.set(fromHex(rightHex), 33);
+export function nodeHash(index, leftHex, rightHex) {
+  const buf = new Uint8Array(72);
+  buf.set(be64(index + 1));
+  buf.set(fromHex(leftHex), 8);
+  buf.set(fromHex(rightHex), 40);
   return toHex(sha256(buf));
 }
 
-export const EMPTY_ROOT = toHex(sha256(new Uint8Array(0)));
-
-function split(n) {
-  let k = 1;
-  while (k * 2 < n) k *= 2;
-  return k;
-}
-
-// Full tree over leaf hashes [lo, hi). Each node: { hash, lo, hi, left, right }.
-export function buildTree(leaves, lo = 0, hi = leaves.length) {
-  const n = hi - lo;
-  if (n <= 0) return null;
-  if (n === 1) return { hash: leaves[lo], lo, hi, left: null, right: null };
-  const k = split(n);
-  const left = buildTree(leaves, lo, lo + k);
-  const right = buildTree(leaves, lo + k, hi);
-  return { hash: nodeHash(left.hash, right.hash), lo, hi, left, right };
-}
-
-export function merkleRoot(leaves) {
-  const tree = buildTree(leaves);
-  return tree ? tree.hash : EMPTY_ROOT;
-}
-
-// Sibling hashes from the leaf up to the root: about log2(n) of them.
-export function inclusionProof(index, leaves) {
-  const path = [];
-  let node = buildTree(leaves);
-  const stack = [];
-  while (node && node.left) {
-    if (index < node.left.hi) {
-      stack.push(node.right.hash);
-      node = node.left;
-    } else {
-      stack.push(node.left.hash);
-      node = node.right;
+// The MMR over `entries` (Uint8Array each). `stored` maps an interior node's index to the
+// hash in _ledger_mmr; a node is bad when that differs from the hash of its children.
+// With `rebuild`, interior hashes are computed instead of read.
+// Node: { index, height, lo, hi (leaf range), hash, left, right, bad }.
+export function buildMmr(entries, stored = new Map(), rebuild = false) {
+  const nodes = [];
+  const peaks = [];
+  entries.forEach((entry, i) => {
+    let node = { index: nodes.length, height: 0, lo: i, hi: i + 1, hash: leafHash(nodes.length, entry) };
+    nodes.push(node);
+    while (peaks.length && peaks.at(-1).height === node.height) {
+      const left = peaks.pop();
+      const index = nodes.length;
+      const expect = nodeHash(index, left.hash, node.hash);
+      const hash = rebuild ? expect : (stored.get(index) ?? null);
+      node = { index, height: node.height + 1, lo: left.lo, hi: node.hi, hash, left, right: node, bad: hash !== expect };
+      nodes.push(node);
     }
-  }
-  while (stack.length) path.push(stack.pop());
-  return path;
+    peaks.push(node);
+  });
+  return { nodes, peaks };
 }
-
-// Recompute the root from one leaf and its proof. Needs no other data.
-export function rootFromProof(index, size, leaf, proof) {
-  function walk(m, n, depth) {
-    if (n === 1) return depth === 0 ? leaf : null;
-    if (depth === 0) return null;
-    const k = split(n);
-    const sibling = proof[depth - 1];
-    if (m < k) {
-      const sub = walk(m, k, depth - 1);
-      return sub && nodeHash(sub, sibling);
-    }
-    const sub = walk(m - k, n - k, depth - 1);
-    return sub && nodeHash(sibling, sub);
-  }
-  if (index < 0 || index >= size) return null;
-  return walk(index, size, proof.length);
-}
-
-export const verifyInclusion = (index, size, leaf, proof, root) =>
-  rootFromProof(index, size, leaf, proof) === root;
 
 export const short = (hex, n = 8) => (hex ? hex.slice(0, n) : '');
