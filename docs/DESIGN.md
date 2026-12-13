@@ -276,6 +276,41 @@ The rewind is a compensating transaction, like `git revert`. History is never de
 It refuses to rewind across a `SCHEMA`, `TRACK` or `UNTRACK` entry, or over an erased change.
 Rewinding a rewind works, because it is just more entries. Cost is O(changes since `seq`).
 
+**As built** (step 8, `src/check.c`, tests in `test/sql/rewind.sql`, `rewind_erasable.sql`):
+
+- `ledger_rewind(seq, reason)` returns the number of row changes undone. `seq` must be an
+  integer from 0 to `ledger_size() - 1`; the last entry is allowed and undoes nothing (the
+  `REWIND` is still written). `reason` may be NULL.
+- First it logs any DDL made without `ledger_exec` (and remakes stale triggers), so that DDL
+  then blocks the rewind like any other `SCHEMA` entry.
+- Each undo must find the row exactly as the change left it: a `DELETE` of the whole row as
+  inserted, an `UPDATE ... WHERE` the new key and new values, an `INSERT OR ABORT` (the `OR`
+  overrides a table's own `ON CONFLICT REPLACE`). If a row was changed without being logged,
+  the rewind stops, names the entry, and points at `ledger_check()`. Nothing is written.
+- `TXN`, `REWIND` and `ERASE` entries are skipped. An erasable ledger reads the old values from
+  the vault; a change with no vault row (erased) stops the rewind.
+- Foreign keys are deferred (`PRAGMA defer_foreign_keys`) and checked when the rewind's
+  savepoint is released. If the result breaks one, the rewind fails and leaves nothing.
+- To undo a rewind, rewind to `size_before - 1`.
+- `ledger_check()` now checks each `REWIND`: its shape, and that `peaks_before` is the
+  accumulator at `size_before`. It does not check that the entries in between are the exact
+  inverse; replaying the tables already checks the values.
+
+**Rewind issues and edge cases (to decide):**
+
+| # | Issue | Now | Options |
+|---|-------|-----|---------|
+| R1 | Any `SCHEMA`, `TRACK` or `UNTRACK` in the range blocks it, even `CREATE INDEX` or a change to an untracked table | Refused | Only block entries that change a tracked table's columns, or that track or untrack one |
+| R2 | The application's triggers fire on the undo writes. An `AFTER DELETE` audit trigger adds rows the target state didn't have (logged, so `ledger_check()` passes). A trigger that writes to a table a later undo touches can make that undo fail (then nothing is written) | Documented | Refuse when tracked tables have other triggers; or `SQLITE_DBCONFIG_ENABLE_TRIGGER` off and log directly, but FK actions still need logging |
+| R3 | `ON DELETE/UPDATE CASCADE` and `SET NULL` actions fire on undo writes too. The usual cases work (tested: a cascade delete is undone), because the cascade's own changes were logged and are undone first. Odd cases fail closed | Documented | — |
+| R4 | Rowid tables whose primary key isn't `INTEGER PRIMARY KEY`: a re-inserted row gets a new rowid (the rowid isn't logged) | Documented | Log the rowid; or recommend `WITHOUT ROWID` |
+| R5 | `AUTOINCREMENT` counters (`sqlite_sequence`) aren't rewound, so new keys stay above the undone ones | Documented; usually wanted | — |
+| R6 | Inside the caller's transaction, `defer_foreign_keys` stays on until its `COMMIT` (turning it off would forget pending violations) | Documented | — |
+| R7 | Rewinding into the middle of a transaction is allowed: the target can be any entry | Allowed | Restrict to `TXN` boundaries |
+| R8 | One prepared statement per undone change; the table is described again whenever the table changes from one entry to the next | ponytail | Cache statements per table if step 14 shows it matters |
+| R9 | The undo writes are ordinary logged changes, so a later `ledger_rewind` can't tell them from the application's | By design (like `git revert`) | — |
+
+
 ## Query functions
 
 All return row data as JSON, built by one shared decoder (`ledger_entry_json(entry)`).
@@ -304,7 +339,7 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 | 5 | Schema logging: `ledger_exec`, authorizer, fallback detection | 4 | Done (`src/schema.c`, `test/sql/schema.sql`) |
 | 6 | Proofs: `ledger_size`, `ledger_peaks`, `ledger_prove`, `ledger_consistency`, `ledger_verify_*` | 1, 3 | Done (`src/proof.c`) |
 | 7 | `ledger_check()` | 4–6 | Done (`src/check.c`); tamper tests in `test/sql/check_tamper.sql`, `check_erasable.sql` |
-| 8 | `ledger_rewind()` | 5, 7 | Forward → rewind → contents match, log only grew, check passes |
+| 8 | `ledger_rewind()` | 5, 7 | Done (`src/check.c`); open issues R1–R9 under Rewind |
 | 9 | `ledger_changes`, `ledger_history` | 4 | Alongside 5–8 |
 | 10 | `ledger_diff`, `ledger_as_of` | 9 | |
 | 11 | `ledger_changeset` | 10 | Checked against SQLite's session extension in a test-only build |

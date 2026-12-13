@@ -60,3 +60,9 @@ SELECT group_concat(kind) = 'table' FROM kinds;
 SELECT EXISTS (SELECT 1 FROM json_each(ledger_check()) WHERE value->>'detail' = 't, key (1): the row differs from the log');
 UPDATE t SET v = 'a' WHERE id = 1; -- logged: old 'sneaky' doesn't match the log's 'a'
 SELECT EXISTS (SELECT 1 FROM json_each(ledger_check()) WHERE value->>'detail' = 'the UPDATE''s old values don''t match the row');
+
+-- A REWIND whose peaks_before isn't the accumulator at its size.
+SELECT ledger_test_append(x'8507000140F6') = 1;
+SELECT EXISTS (SELECT 1 FROM json_each(ledger_check()) WHERE value->>'detail' = 'the REWIND''s peaks_before isn''t the accumulator at size 1');
+SELECT ledger_test_append(x'8407000140') = 1;
+SELECT EXISTS (SELECT 1 FROM json_each(ledger_check()) WHERE value->>'detail' = 'malformed REWIND entry');

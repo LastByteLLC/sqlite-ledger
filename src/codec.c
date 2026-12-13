@@ -108,6 +108,9 @@ typedef struct {
     const char *name, *sql;
     const codec_schema_item *items; /* SCHEMA; sql holds the statement */
     size_t nitems;
+    int64_t size;         /* REWIND: tbl holds target_seq, sql the reason */
+    const uint8_t *peaks; /* REWIND */
+    size_t npeaks;
 } args;
 
 typedef void (*emit_fn)(QCBOREncodeContext *, const args *);
@@ -288,6 +291,22 @@ size_t codec_schema(const char *stmt, const codec_schema_item *items, size_t n, 
                     size_t cap) {
     args a = {.sql = stmt, .items = items, .nitems = n};
     return encode(emit_schema, &a, buf, cap);
+}
+
+static void emit_rewind(QCBOREncodeContext *e, const args *a) {
+    QCBOREncode_OpenArray(e);
+    QCBOREncode_AddUInt64(e, 7);
+    QCBOREncode_AddInt64(e, a->tbl);
+    QCBOREncode_AddInt64(e, a->size);
+    QCBOREncode_AddBytes(e, ubc(a->peaks, a->npeaks));
+    add_text_or_null(e, a->sql);
+    QCBOREncode_CloseArray(e);
+}
+
+size_t codec_rewind(int64_t target_seq, int64_t size, const uint8_t *peaks, size_t npeaks,
+                    const char *reason, uint8_t *buf, size_t cap) {
+    args a = {.tbl = target_seq, .size = size, .peaks = peaks, .npeaks = npeaks, .sql = reason};
+    return encode(emit_rewind, &a, buf, cap);
 }
 
 /* ---- Canonical check: decode, re-encode, compare ---- */

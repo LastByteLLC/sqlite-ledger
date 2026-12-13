@@ -81,7 +81,7 @@ typedef struct {
 int table_describe(sqlite3 *db, const char *name, ledger_table *t, char **err);
 void table_free(ledger_table *t);
 
-/* Registers ledger_check. */
+/* Registers ledger_check and ledger_rewind. */
 int check_register(sqlite3 *db, ledger *L);
 
 /* Registers ledger_track, ledger_untrack and _ledger_append. */
@@ -126,6 +126,10 @@ typedef struct {
 } ledger_reader;
 int ledger_read_node(void *reader, uint64_t idx, uint8_t out[32]);
 void ledger_reader_close(ledger_reader *r);
+
+/* The accumulator at leaves (FORMAT.md §1) in acc (room for MMR_MAX hashes). Returns the
+ * number of peaks, or -1 if a node is missing or malformed. */
+int ledger_accumulator(ledger *L, sqlite3_int64 leaves, uint8_t *acc);
 
 /* Sets an SQL function error from an sqlite3_mprintf'd message, and frees it. */
 void ledger_result_error(sqlite3_context *ctx, int rc, char *err);

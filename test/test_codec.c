@@ -128,6 +128,11 @@ int main(void) {
              "84 05 01 6174 71435245415445205441424c4520742861 29"));
     CHECK(is(codec_untrack(1, buf, sizeof buf), "82 06 01"));
 
+    /* REWIND */
+    CHECK(is(codec_rewind(4, 300, (const uint8_t *)"\xab\xcd", 2, "x", buf, sizeof buf),
+             "85 07 04 19012c 42abcd 6178"));
+    CHECK(is(codec_rewind(4, 7, NULL, 0, NULL, buf, sizeof buf), "85 07 04 07 40 f6"));
+
     /* Measuring: a NULL or small buffer returns the size needed. */
     size_t need = codec_row(1, 1, key, 1, NULL, alice, 3, NULL, NULL, 0);
     CHECK(need == 18 && codec_row(1, 1, key, 1, NULL, alice, 3, NULL, buf, 4) == 18);

@@ -10,8 +10,9 @@ the log takes O(log n) hashes, and so does proving that a newer log only appends
 
 > **Status: pre-alpha.** Working: `ledger_init`, `ledger_track` / `ledger_untrack` (every
 > INSERT, UPDATE and DELETE on a tracked table is logged), `ledger_exec` (schema changes),
-> `ledger_check`, `ledger_size`, `ledger_peaks`, and the proof functions. The Merkle Mountain
-> Range passes the IETF working group's vectors. Not yet: rewind, erase and the query functions.
+> `ledger_check`, `ledger_rewind`, `ledger_size`, `ledger_peaks`, and the proof functions. The
+> Merkle Mountain Range passes the IETF working group's vectors. Not yet: erase and the query
+> functions.
 > The API below is the design target and may change.
 
 ## Quick start
@@ -73,7 +74,9 @@ SELECT ledger_exec('ALTER TABLE accounts ADD COLUMN note TEXT');
 -- '[]' = intact. O(n). One row per problem:
 SELECT value FROM json_each(ledger_check());
 
--- Undo everything after entry 1000. The undo is itself logged, plus a REWIND entry.
+-- Undo everything after entry 1000. The undo is itself logged, plus a REWIND entry; returns
+-- the number of row changes undone. Refuses to cross a schema or tracking change. To undo
+-- a rewind, rewind to the entry just before it (ledger_size() - 1 when it was called).
 SELECT ledger_rewind(1000, 'revert bad import');
 
 -- Erasable ledgers only: delete a row's stored values from history; proofs stay valid.
@@ -226,7 +229,8 @@ src/store.c          ledger tables, ledger_init, appending, ledger_size, ledger_
 src/proof.c          ledger_prove, ledger_consistency, ledger_verify_*
 src/track.c          ledger_track, ledger_untrack, and the trigger callback _ledger_append
 src/schema.c         ledger_exec, the DDL authorizer, and detection of unlogged DDL
-src/check.c          ledger_check: entries, tree, vault, schema, and a replay of each table
+src/check.c          ledger_check (entries, tree, vault, schema, a replay of each table) and
+                     ledger_rewind
 src/codec.c, codec.h entry encoder and canonical-CBOR check (no SQLite)
 src/ledger_int.h     interface between the extension's modules
 vendor/sha-2/        vendored SHA-256 (with its LICENSE.md)

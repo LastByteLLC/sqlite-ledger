@@ -65,6 +65,11 @@ typedef struct {
 size_t codec_schema(const char *stmt, const codec_schema_item *items, size_t n, uint8_t *buf,
                     size_t cap);
 
+/* REWIND [7, target_seq, size_before, peaks_before, reason / null]: peaks_before is the
+ * accumulator at size_before (FORMAT.md §1), as one byte string. */
+size_t codec_rewind(int64_t target_seq, int64_t size, const uint8_t *peaks, size_t npeaks,
+                    const char *reason, uint8_t *buf, size_t cap);
+
 /* A decoded item, in preorder (an array, then its elements). */
 enum { CI_ARRAY, CI_VALUE, CI_UINT, CI_BIGNUM, CI_BOOL };
 typedef struct {

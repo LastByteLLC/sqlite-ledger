@@ -128,6 +128,18 @@ SCHEMA  [4, stmt / null, [[type, name, old_sql / null, new_sql / null (, old_nam
   element, its old name.
 - The ledger's own objects (`_ledger*`) and SQLite's (`sqlite_*`) are left out.
 
+### REWIND
+
+```
+REWIND  [7, target_seq, size_before, peaks_before, reason / null]
+```
+
+- Written by `ledger_rewind(target_seq, reason)` after the row changes that undo entries
+  `target_seq + 1` to `size_before - 1`, in the same transaction.
+- `size_before` is the number of entries before the rewind started; `peaks_before` is the
+  accumulator at that size (§1), as one byte string, so the entry names the exact log it undid.
+- `reason` is text, or null.
+
 ### INIT (seq 0)
 
 ```

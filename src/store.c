@@ -438,6 +438,17 @@ static void fn_size(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     sqlite3_result_int64(ctx, leaves);
 }
 
+int ledger_accumulator(ledger *L, sqlite3_int64 leaves, uint8_t *acc) {
+    uint64_t p[MMR_MAX];
+    int n = mmr_peaks(mmr_size((uint64_t)leaves), p);
+    ledger_reader r = {L->db, NULL, NULL};
+    for (int k = 0; n >= 0 && k < n; k++)
+        if (ledger_read_node(&r, p[k], acc + (size_t)k * MMR_HASH))
+            n = -1;
+    ledger_reader_close(&r);
+    return n;
+}
+
 /* ledger_peaks([leaves]): the accumulator, highest peak first, as one BLOB. */
 static void fn_peaks(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     ledger *L = sqlite3_user_data(ctx);
@@ -459,15 +470,10 @@ static void fn_peaks(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
                             sqlite3_mprintf("ledger: size must be an integer from 0 to %lld", cur));
         return;
     }
-    uint64_t p[MMR_MAX];
     uint8_t acc[MMR_MAX * MMR_HASH];
-    int n = mmr_peaks(mmr_size((uint64_t)leaves), p);
-    ledger_reader r = {L->db, NULL, NULL};
-    for (int k = 0; rc == SQLITE_OK && k < n; k++)
-        if (ledger_read_node(&r, p[k], acc + (size_t)k * MMR_HASH))
-            rc = SQLITE_CORRUPT;
-    ledger_reader_close(&r);
-    if (rc != SQLITE_OK) {
+    int n = ledger_accumulator(L, leaves, acc);
+    if (n < 0) {
+        rc = SQLITE_CORRUPT;
         ledger_result_error(
             ctx, rc,
             sqlite3_mprintf("ledger: a tree node is missing or malformed; run ledger_check()"));

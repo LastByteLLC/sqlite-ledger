@@ -1,4 +1,6 @@
 /*
+ * ledger_check() and ledger_rewind(), which both read row changes back out of the log.
+ *
  * ledger_check(): the integrity check (DESIGN.md, "Integrity check"). Returns a JSON array of
  * problems, [] when everything checks out:
  *   [{"check": "tree" | "entry" | "config" | "vault" | "schema" | "table",
@@ -26,8 +28,25 @@ typedef struct {
     int problems, replaying, erasable, row_index;
     codec_item *it, *pit; /* items of the entry and of its vault payload */
     size_t cap, pcap;
+    uint8_t *ebuf, *pbuf; /* copies of the entry and of its vault payload */
+    size_t ecap, pbcap;
     sqlite3_stmt *vault;
 } chk;
+
+/* Copies n bytes into *buf, grown as needed. NULL if out of memory. */
+static const uint8_t *keep(uint8_t **buf, size_t *cap, const void *p, int n) {
+    size_t want = n > 0 ? (size_t)n : 1;
+    if (want > *cap) {
+        uint8_t *b = sqlite3_realloc64(*buf, want);
+        if (!b)
+            return NULL;
+        *buf = b;
+        *cap = want;
+    }
+    if (n > 0)
+        memcpy(*buf, p, (size_t)n);
+    return *buf;
+}
 
 static void problem(chk *c, const char *check, sqlite3_int64 seq, const char *fmt, ...) {
     if (c->problems++ >= MAX_PROBLEMS)
@@ -207,8 +226,9 @@ static int parse_row(chk *c, sqlite3_int64 seq, const codec_item *it, size_t n, 
         return 0;
     }
     const uint8_t *salt = sqlite3_column_blob(c->vault, 0);
-    const uint8_t *pay = sqlite3_column_blob(c->vault, 1);
     int sn = sqlite3_column_bytes(c->vault, 0), pn = sqlite3_column_bytes(c->vault, 1);
+    /* A copy: the values decoded from it must outlive the statement. */
+    const uint8_t *pay = keep(&c->pbuf, &c->pbcap, sqlite3_column_blob(c->vault, 1), pn);
     uint8_t h[32];
     struct Sha_256 sh;
     sha_256_init(&sh, h);
@@ -217,7 +237,8 @@ static int parse_row(chk *c, sqlite3_int64 seq, const codec_item *it, size_t n, 
     if (pay)
         sha_256_write(&sh, pay, (size_t)pn);
     sha_256_close(&sh);
-    int hashed = sn == 16 && memcmp(h, it[i].v.p, 32) == 0;
+    int hashed = pay && sn == 16 && memcmp(h, it[i].v.p, 32) == 0;
+    sqlite3_reset(c->vault);
     size_t pcount = hashed ? decode(pay, pn, &c->pit, &c->pcap) : 0;
     if (!hashed) {
         if (!c->replaying)
@@ -323,6 +344,23 @@ static int tracked(chk *c, sqlite3_int64 tbl) {
     return yes;
 }
 
+static void rewind_entry(chk *c, sqlite3_int64 seq, const codec_item *it, size_t n) {
+    sqlite3_int64 target, size;
+    int ok = it[0].count == 5 && n == 6 && int_at(it, n, 2, &target) && int_at(it, n, 3, &size) &&
+             it[4].kind == CI_VALUE && it[4].v.type == CV_BLOB && it[5].kind == CI_VALUE &&
+             (it[5].v.type == CV_TEXT || it[5].v.type == CV_NULL) && target >= 0 && target < size &&
+             size <= seq;
+    if (!ok) {
+        problem(c, "entry", seq, "malformed REWIND entry");
+        return;
+    }
+    uint8_t acc[MMR_MAX * MMR_HASH];
+    int np = ledger_accumulator(c->L, size, acc);
+    if (np < 0 || it[4].v.n != (size_t)np * MMR_HASH || memcmp(acc, it[4].v.p, it[4].v.n) != 0)
+        problem(c, "entry", seq, "the REWIND's peaks_before isn't the accumulator at size %lld",
+                size);
+}
+
 static sqlite3_int64 pass_log(chk *c) {
     sqlite3_stmt *st;
     sqlite3_int64 expect = 0;
@@ -377,8 +415,10 @@ static sqlite3_int64 pass_log(chk *c) {
             if (it[0].count != 2 || n < 3 || it[2].kind != CI_VALUE || it[2].v.type != CV_INT)
                 problem(c, "entry", seq, "malformed TXN entry");
             break;
-        case LEDGER_REWIND: /* ponytail: checked once rewind (step 8) and erase (12) exist */
-        case LEDGER_ERASE:
+        case LEDGER_REWIND:
+            rewind_entry(c, seq, it, n);
+            break;
+        case LEDGER_ERASE: /* ponytail: checked once erase (step 12) exists */
             break;
         default:
             problem(c, "entry", seq, "%s",
@@ -524,10 +564,10 @@ static int row_is(chk *c, const ledger_table *t, const rowent *r, const int *idx
     return res;
 }
 
-static int run_change(chk *c, const char *sql, const codec_value *a, int na, const codec_value *b,
-                      int nb) {
+static int run_change(sqlite3 *db, const char *sql, const codec_value *a, int na,
+                      const codec_value *b, int nb) {
     sqlite3_stmt *st;
-    int rc = sql ? sqlite3_prepare_v2(c->s, sql, -1, &st, NULL) : SQLITE_NOMEM;
+    int rc = sql ? sqlite3_prepare_v2(db, sql, -1, &st, NULL) : SQLITE_NOMEM;
     if (rc != SQLITE_OK)
         return rc;
     for (int k = 0; k < na; k++)
@@ -582,7 +622,7 @@ static void apply(chk *c, const ledger_table *t, const rowent *r, sqlite3_int64 
         sqlite3_str_appendf(s, ")");
         char *sql = sqlite3_str_finish(s);
         s = NULL;
-        if (run_change(c, sql, r->b, r->nb, NULL, 0) != SQLITE_OK)
+        if (run_change(c->s, sql, r->b, r->nb, NULL, 0) != SQLITE_OK)
             problem(c, "table", seq, "can't replay the INSERT: %s", sqlite3_errmsg(c->s));
         sqlite3_free(sql);
         goto done;
@@ -605,7 +645,7 @@ static void apply(chk *c, const ledger_table *t, const rowent *r, sqlite3_int64 
     where_key(s, t, 1);
     char *sql = sqlite3_str_finish(s);
     s = NULL;
-    if (run_change(c, sql, r->key, r->nkey, r->op == LEDGER_UPDATE ? r->b : NULL,
+    if (run_change(c->s, sql, r->key, r->nkey, r->op == LEDGER_UPDATE ? r->b : NULL,
                    r->op == LEDGER_UPDATE ? n : 0) != SQLITE_OK)
         problem(c, "table", seq, "can't replay the change: %s", sqlite3_errmsg(c->s));
     sqlite3_free(sql);
@@ -952,9 +992,274 @@ static void fn_check(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     sqlite3_close(c.s);
     sqlite3_free(c.it);
     sqlite3_free(c.pit);
+    sqlite3_free(c.pbuf);
+}
+
+/* ---- ledger_rewind(seq, reason) (DESIGN.md, "Rewind") ---- */
+
+static int rfail(char **err, int rc, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char *msg = sqlite3_vmprintf(fmt, ap);
+    va_end(ap);
+    *err = sqlite3_mprintf("ledger: %s", msg ? msg : "out of memory");
+    sqlite3_free(msg);
+    return rc;
+}
+
+/* Undoes one row change by writing through the table, so the tracking triggers log the
+ * write. The write must find the row exactly as the change left it; if it doesn't, the
+ * table was changed without being logged. */
+static int undo(ledger *L, const ledger_table *t, const rowent *r, sqlite3_int64 seq, char **err) {
+    int nv = r->op == LEDGER_INSERT ? r->nb : r->na, n = 0, ok = 1;
+    int *idx = sqlite3_malloc64(sizeof *idx * (size_t)(t->ncols + 1));
+    codec_value *v = sqlite3_malloc64(sizeof *v * (size_t)(2 * t->ncols + t->nkey + 1));
+    sqlite3_str *s = sqlite3_str_new(NULL);
+    if (!idx || !v) {
+        ok = 0;
+    } else if (r->op == LEDGER_UPDATE) {
+        for (int i = 0; i < t->ncols; i++)
+            if (mask_bit(&r->mask, i))
+                idx[n++] = i;
+        ok = n == nv && mask_bits(&r->mask) == n && r->nkey == t->nkey;
+    } else {
+        ok = nv == t->ncols && r->nkey == t->nkey;
+    }
+    if (ok && r->op == LEDGER_INSERT) { /* delete the row the INSERT made */
+        sqlite3_str_appendf(s, "DELETE FROM main.\"%w\"", t->name);
+        for (int i = 0; i < t->ncols; i++) {
+            sqlite3_str_appendf(s, "%s\"%w\" IS ?%d", i ? " AND " : " WHERE ", t->cols[i], i + 1);
+            v[i] = r->b[i];
+        }
+        n = t->ncols;
+    } else if (ok && r->op == LEDGER_DELETE) { /* put the deleted row back */
+        sqlite3_str_appendf(s, "INSERT OR ABORT INTO main.\"%w\"(", t->name);
+        for (int i = 0; i < t->ncols; i++)
+            sqlite3_str_appendf(s, "%s\"%w\"", i ? ", " : "", t->cols[i]);
+        sqlite3_str_appendf(s, ") VALUES (");
+        for (int i = 0; i < t->ncols; i++) {
+            sqlite3_str_appendf(s, "%s?%d", i ? ", " : "", i + 1);
+            v[i] = r->a[i];
+        }
+        sqlite3_str_appendf(s, ")");
+        n = t->ncols;
+    } else if (ok) { /* write the old values back, finding the row by its new key */
+        sqlite3_str_appendf(s, "UPDATE OR ABORT main.\"%w\" SET ", t->name);
+        for (int k = 0; k < n; k++) {
+            sqlite3_str_appendf(s, "%s\"%w\" = ?%d", k ? ", " : "", t->cols[idx[k]], k + 1);
+            v[k] = r->a[k];
+        }
+        for (int k = 0; k < t->nkey; k++) {
+            v[n + k] = r->key[k];
+            for (int j = 0; j < n; j++)
+                if (idx[j] == t->key[k])
+                    v[n + k] = r->b[j];
+            sqlite3_str_appendf(s, "%s\"%w\" IS ?%d", k ? " AND " : " WHERE ", t->cols[t->key[k]],
+                                n + k + 1);
+        }
+        for (int k = 0; k < n; k++) {
+            sqlite3_str_appendf(s, " AND \"%w\" IS ?%d", t->cols[idx[k]], n + t->nkey + k + 1);
+            v[n + t->nkey + k] = r->b[k];
+        }
+        n = 2 * n + t->nkey;
+    }
+    char *sql = sqlite3_str_finish(s);
+    int rc = !ok ? rfail(err, SQLITE_CORRUPT, "entry %lld doesn't fit table %s; run ledger_check()",
+                         seq, t->name)
+             : !sql ? SQLITE_NOMEM
+                    : run_change(L->db, sql, v, n, NULL, 0);
+    if (rc == SQLITE_OK && sqlite3_changes(L->db) != 1)
+        rc = rfail(err, SQLITE_CONSTRAINT,
+                   "can't undo entry %lld: the row in %s isn't as the log left it, so it was "
+                   "changed without being logged; run ledger_check()",
+                   seq, t->name);
+    else if (rc != SQLITE_OK && !*err)
+        rc = rfail(err, rc, "can't undo entry %lld in %s: %s", seq, t->name, sqlite3_errmsg(L->db));
+    sqlite3_free(sql);
+    sqlite3_free(idx);
+    sqlite3_free(v);
+    return rc;
+}
+
+/* The tracked table tbl, described as it is now. */
+static int describe_tbl(ledger *L, sqlite3_int64 tbl, ledger_table *t, char **err) {
+    sqlite3_stmt *st;
+    char *name = NULL;
+    memset(t, 0, sizeof *t);
+    if (sqlite3_prepare_v2(L->db, "SELECT name FROM _ledger_tables WHERE tbl = ?1 AND active", -1,
+                           &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, tbl);
+        if (sqlite3_step(st) == SQLITE_ROW)
+            name = sqlite3_mprintf("%s", sqlite3_column_text(st, 0));
+        sqlite3_finalize(st);
+    }
+    int rc = name ? table_describe(L->db, name, t, err)
+                  : rfail(err, SQLITE_CORRUPT, "table %lld isn't tracked; run ledger_check()", tbl);
+    sqlite3_free(name);
+    return rc;
+}
+
+/* Undoes entries size-1 down to target+1, then appends REWIND. *undone counts row changes. */
+static int rewind_log(chk *c, sqlite3_int64 target, const char *reason, sqlite3_int64 *undone,
+                      char **err) {
+    ledger *L = c->L;
+    sqlite3_int64 size, cur = -1;
+    int rc = schema_sync(L, NULL, 1, err); /* DDL made elsewhere is logged, and then blocks */
+    if (rc == SQLITE_OK)
+        rc = ledger_leaves(L, &size, err);
+    if (rc != SQLITE_OK)
+        return rc;
+    if (target < 0 || target >= size)
+        return rfail(err, SQLITE_RANGE, "seq must be from 0 to %lld", size - 1);
+    uint8_t acc[MMR_MAX * MMR_HASH];
+    int np = ledger_accumulator(L, size, acc);
+    if (np < 0)
+        return rfail(err, SQLITE_CORRUPT,
+                     "a tree node is missing or malformed; run ledger_check()");
+    sqlite3_stmt *st;
+    rc = sqlite3_prepare_v2(L->db, "SELECT entry FROM _ledger WHERE seq = ?1", -1, &st, NULL);
+    ledger_table t;
+    memset(&t, 0, sizeof t);
+    for (sqlite3_int64 seq = size - 1; rc == SQLITE_OK && seq > target; seq--) {
+        sqlite3_bind_int64(st, 1, seq);
+        const uint8_t *e = NULL;
+        int len = 0;
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            len = sqlite3_column_bytes(st, 0);
+            e = keep(&c->ebuf, &c->ecap, sqlite3_column_blob(st, 0), len);
+        }
+        sqlite3_reset(st); /* nothing stays open while the undo writes */
+        size_t n = e ? decode(e, len, &c->it, &c->cap) : 0;
+        sqlite3_int64 type = -1;
+        if (!n || c->it[0].kind != CI_ARRAY || !int_at(c->it, n, 1, &type))
+            type = -1;
+        rowent r;
+        switch (type) {
+        case LEDGER_TXN:
+        case LEDGER_REWIND: /* its row changes are undone like any others */
+        case LEDGER_ERASE:  /* the erased changes themselves can't be undone */
+            break;
+        case LEDGER_INSERT:
+        case LEDGER_UPDATE:
+        case LEDGER_DELETE:
+            if (!parse_row(c, seq, c->it, n, &r)) {
+                rc = rfail(err, SQLITE_CORRUPT,
+                           c->erasable ? "can't undo entry %lld: its row data was erased or is "
+                                         "damaged (run ledger_check())"
+                                       : "can't undo entry %lld: it is damaged; run ledger_check()",
+                           seq);
+                break;
+            }
+            if (r.tbl != cur) {
+                table_free(&t);
+                cur = r.tbl;
+                rc = describe_tbl(L, r.tbl, &t, err);
+            }
+            if (rc == SQLITE_OK)
+                rc = undo(L, &t, &r, seq, err);
+            rowent_free(&r);
+            ++*undone;
+            break;
+        case LEDGER_SCHEMA:
+        case LEDGER_TRACK:
+        case LEDGER_UNTRACK:
+            /* ponytail: refused outright; replaying the DDL backwards is not attempted */
+            rc = rfail(err, SQLITE_ERROR,
+                       "can't rewind past entry %lld, a %s: rewinding across schema changes and "
+                       "tracking changes isn't supported",
+                       seq, type == LEDGER_SCHEMA ? "schema change" : "tracking change");
+            break;
+        default:
+            rc = rfail(err, SQLITE_CORRUPT, "entry %lld isn't a valid entry; run ledger_check()",
+                       seq);
+        }
+    }
+    sqlite3_finalize(st);
+    table_free(&t);
+    if (rc != SQLITE_OK)
+        return rc;
+    size_t len = codec_rewind(target, size, acc, (size_t)np * MMR_HASH, reason, NULL, 0);
+    uint8_t *b = len ? sqlite3_malloc64(len) : NULL;
+    if (!b)
+        return SQLITE_NOMEM;
+    codec_rewind(target, size, acc, (size_t)np * MMR_HASH, reason, b, len);
+    rc = ledger_append(L, b, len, NULL, err);
+    sqlite3_free(b);
+    return rc;
+}
+
+static void fn_rewind(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    ledger *L = sqlite3_user_data(ctx);
+    char *err = NULL;
+    if (sqlite3_value_type(argv[0]) != SQLITE_INTEGER) {
+        ledger_result_error(ctx, SQLITE_MISUSE, sqlite3_mprintf("ledger: seq must be an integer"));
+        return;
+    }
+    if (L->ddl) {
+        ledger_result_error(ctx, SQLITE_MISUSE,
+                            sqlite3_mprintf("ledger: can't run inside ledger_exec"));
+        return;
+    }
+    int rc = ledger_config(L, &err);
+    if (rc != SQLITE_OK) {
+        ledger_result_error(ctx, rc, err);
+        return;
+    }
+    chk c;
+    memset(&c, 0, sizeof c);
+    c.L = L;
+    c.erasable = L->erasable;
+    c.replaying = 1; /* parse_row reports nothing */
+    if (c.erasable)
+        rc = sqlite3_prepare_v2(L->db, "SELECT salt, payload FROM _ledger_vault WHERE seq = ?1", -1,
+                                &c.vault, NULL);
+    /* Undoing a cascade re-inserts children before their parent: check foreign keys at the
+     * end. Turning the pragma off again would forget violations, so it is left on inside the
+     * caller's transaction; COMMIT turns it off. */
+    sqlite3_stmt *st;
+    int deferred = 0;
+    if (rc == SQLITE_OK &&
+        sqlite3_prepare_v2(L->db, "PRAGMA defer_foreign_keys", -1, &st, NULL) == SQLITE_OK) {
+        deferred = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+    }
+    sqlite3_int64 undone = 0;
+    L->ddl = LEDGER_DDL_INTERNAL;
+    if (rc == SQLITE_OK)
+        rc = sqlite3_exec(L->db, "SAVEPOINT ledger_rewind; PRAGMA defer_foreign_keys = ON", NULL,
+                          NULL, &err);
+    if (rc == SQLITE_OK) {
+        rc = rewind_log(&c, sqlite3_value_int64(argv[0]), (const char *)sqlite3_value_text(argv[1]),
+                        &undone, &err);
+        if (rc == SQLITE_OK && sqlite3_exec(L->db, "RELEASE ledger_rewind", NULL, NULL, NULL)) {
+            rc = sqlite3_extended_errcode(L->db); /* a foreign key the result breaks */
+            err = sqlite3_mprintf("ledger: can't rewind: %s", sqlite3_errmsg(L->db));
+        }
+        if (rc != SQLITE_OK) {
+            sqlite3_exec(L->db, "ROLLBACK TO ledger_rewind; RELEASE ledger_rewind", NULL, NULL,
+                         NULL);
+            if (!deferred)
+                sqlite3_exec(L->db, "PRAGMA defer_foreign_keys = OFF", NULL, NULL, NULL);
+        }
+    }
+    L->ddl = 0;
+    sqlite3_finalize(c.vault);
+    sqlite3_free(c.it);
+    sqlite3_free(c.pit);
+    sqlite3_free(c.ebuf);
+    sqlite3_free(c.pbuf);
+    if (rc != SQLITE_OK)
+        ledger_result_error(ctx, rc, err);
+    else
+        sqlite3_result_int64(ctx, undone);
 }
 
 int check_register(sqlite3 *db, ledger *L) {
-    return sqlite3_create_function(db, "ledger_check", 0, SQLITE_UTF8 | SQLITE_DIRECTONLY, L,
-                                   fn_check, NULL, NULL);
+    int rc = sqlite3_create_function(db, "ledger_check", 0, SQLITE_UTF8 | SQLITE_DIRECTONLY, L,
+                                     fn_check, NULL, NULL);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_create_function(db, "ledger_rewind", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY, L,
+                                     fn_rewind, NULL, NULL);
+    return rc;
 }
