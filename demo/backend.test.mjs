@@ -65,5 +65,31 @@ be.attacker.remove(r.size - 2, true);
 r = be.verify({ checkpoints: [cp4], receipts: [] });
 check(!r.checkpoints[0].ok, 'truncated log fails the checkpoint');
 
+fresh();
+check(be.history('t', be.rowKey('t', 1)).map((h) => h.op).join() === 'insert,update', 'ledger_history of row 1');
+r = be.verify();
+const size = r.size;
+be.run("UPDATE t SET b = 9 WHERE id = 2");
+check(be.rewind(size - 1, 'test') === 1 && be.rows('t').values[1][3] === 2 && be.verify().ok, 'ledger_rewind undoes the update');
+check(be.consistencyProof(3).proof.length > 0, 'ledger_consistency returns a proof');
+const file = be.checkpointFile();
+check(file.ok && be.checkFile(file.path).length === 0, 'ledger_checkpoint file verifies and seeds ledger_check');
+be.setTracked('t', false);
+check(!be.tracked().includes('t') && be.verify().ok, 'ledger_untrack');
+be.setTracked('t', true);
+check(be.tracked().includes('t'), 'ledger_track again');
+be.attacker.corruptNode(2);
+check(!be.verify().ok, 'corrupted tree node is caught');
+fresh();
+be.attacker.stripTriggers('t');
+r = be.verify();
+check(!r.ok && r.problems.some((p) => p.check === 'schema'), 'stripped triggers are caught');
+
+be.reset(true);
+be.run('CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)');
+be.run("INSERT INTO t (a) VALUES ('secret')");
+check(be.erase('t', 1, 'test') === 1 && be.verify().ok, 'erasable ledger: ledger_erase keeps the check passing');
+check(be.history('t', 1)[0].new.includes('erased'), 'erased values are gone from history');
+
 console.log(failures ? `${failures} failed` : 'all passed');
 process.exit(failures ? 1 : 0);

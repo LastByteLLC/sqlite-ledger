@@ -180,8 +180,11 @@ calls, so they should also build with Emscripten, though CI does not test that. 
 ### Browser demo
 
 `demo/` is a page that runs the extension in the browser: sql.js rebuilt with the extension
-compiled into SQLite. It edits a tracked table, draws the MMR from `_ledger` and `_ledger_mmr`,
-shows proofs, and plays an attacker who edits the file with plain SQLite.
+compiled into SQLite. It edits tracked tables; draws the MMR from `_ledger` and `_ledger_mmr`;
+walks each proof step by step; exercises history, rewind, erase (erasable mode), track/untrack,
+`ledger_exec`, consistency proofs and checkpoint files; and runs one-click attacks with plain
+SQLite (forged rows, rewritten or deleted entries, a rebuilt tree, a corrupted node, logging
+switched off), logging what `ledger_check()` and the auditor's checkpoints catch after each one.
 
 ```sh
 sh demo/build.sh                     # needs emcc; writes demo/vendor/sql-wasm.{js,wasm}

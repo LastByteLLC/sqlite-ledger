@@ -104,27 +104,49 @@ export function nodeHash(index, leftHex, rightHex) {
   return toHex(sha256(buf));
 }
 
-// The MMR over `entries` (Uint8Array each). `stored` maps an interior node's index to the
+// The MMR over `entries` (Uint8Array each, indexed by seq). `stored` maps an interior node's index to the
 // hash in _ledger_mmr; a node is bad when that differs from the hash of its children.
 // With `rebuild`, interior hashes are computed instead of read.
-// Node: { index, height, lo, hi (leaf range), hash, left, right, bad }.
+// Node: { index, height, lo, hi (leaf range), hash, left, right, parent, bad }.
 export function buildMmr(entries, stored = new Map(), rebuild = false) {
   const nodes = [];
   const peaks = [];
-  entries.forEach((entry, i) => {
-    let node = { index: nodes.length, height: 0, lo: i, hi: i + 1, hash: leafHash(nodes.length, entry) };
+  // A hole in `entries` (a deleted entry) is a missing leaf: hash null, bad.
+  Array.from(entries, (entry, i) => {
+    let node = entry
+      ? { index: nodes.length, height: 0, lo: i, hi: i + 1, hash: leafHash(nodes.length, entry) }
+      : { index: nodes.length, height: 0, lo: i, hi: i + 1, hash: null, bad: true };
     nodes.push(node);
     while (peaks.length && peaks.at(-1).height === node.height) {
       const left = peaks.pop();
       const index = nodes.length;
-      const expect = nodeHash(index, left.hash, node.hash);
+      const expect = left.hash && node.hash ? nodeHash(index, left.hash, node.hash) : null;
       const hash = rebuild ? expect : (stored.get(index) ?? null);
-      node = { index, height: node.height + 1, lo: left.lo, hi: node.hi, hash, left, right: node, bad: hash !== expect };
-      nodes.push(node);
+      const parent = { index, height: node.height + 1, lo: left.lo, hi: node.hi, hash, left, right: node, bad: !expect || hash !== expect };
+      left.parent = node.parent = parent;
+      nodes.push(parent);
+      node = parent;
     }
     peaks.push(node);
   });
   return { nodes, peaks };
+}
+
+// Recompute the path from leaf `i` to its peak, as a verifier does with a proof: each
+// step hashes the running value with the sibling's stored hash, and compares with the
+// hash stored at that node. Shows where a chain of hashes breaks.
+export function walkPath(mmr, i) {
+  let node = mmr.nodes.find((n) => !n.left && n.lo === i);
+  let value = node.hash;
+  const steps = [{ index: node.index, what: 'leaf', value, stored: null }];
+  while (node.parent) {
+    const p = node.parent;
+    const sib = p.left === node ? p.right : p.left;
+    value = value && sib.hash ? (p.left === node ? nodeHash(p.index, value, sib.hash) : nodeHash(p.index, sib.hash, value)) : null;
+    steps.push({ index: p.index, sibling: sib.index, what: p.parent ? 'node' : 'peak', value, stored: p.hash });
+    node = p;
+  }
+  return { steps, peak: node, value };
 }
 
 export const short = (hex, n = 8) => (hex ? hex.slice(0, n) : '');

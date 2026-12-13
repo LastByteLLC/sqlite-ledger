@@ -61,17 +61,14 @@
   .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
   .row input[type=text], .row input[type=number] { font: inherit; padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px; }
   #sql { flex: 1; min-width: 180px; font-family: var(--mono); font-size: 13px; }
-  #sqlOut { margin: 8px 0 0; font: 12.5px/1.4 var(--mono); white-space: pre-wrap; color: var(--muted); max-height: 130px; overflow: auto; }
-  #sqlOut.err { color: var(--bad); }
   .scroll { max-height: 330px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
   #ledgerTable th { position: sticky; top: 0; background: var(--panel); }
   #ledgerTable tbody tr { cursor: pointer; }
   #ledgerTable tr.sel td { background: var(--path-bg); }
   #ledgerTable tr.bad td { background: var(--bad-bg); }
-  #grid tr.bad td, #grid tr.bad input { background: var(--bad-bg); color: var(--bad); }
   .mono { font-family: var(--mono); font-size: 12.5px; }
   .op { display: inline-block; width: 20px; text-align: center; border-radius: 4px; font: 600 12px var(--mono); padding: 1px 0; }
-  .op.I { background: var(--ok-bg); color: var(--ok); } .op.U { background: var(--path-bg); color: var(--path); } .op.D { background: var(--bad-bg); color: var(--bad); } .op.T, .op.K, .op.S, .op.R, .op.E, .op.L { background: #eef0f4; color: var(--muted); }
+  .op.I { background: var(--ok-bg); color: var(--ok); } .op.U { background: var(--path-bg); color: var(--path); } .op.D { background: var(--bad-bg); color: var(--bad); } .op.T, .op.K, .op.S, .op.R, .op.E, .op.L, .op.C { background: #eef0f4; color: var(--muted); }
   #treeWrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px; min-height: 120px; }
   #treeWrap svg { display: block; margin: 0 auto; }
   .n rect { fill: var(--ok-bg); stroke: var(--ok); stroke-width: 1; }
@@ -92,9 +89,40 @@
   .list li.bad { background: var(--bad-bg); border-color: #f1bbb5; }
   .tag { font-weight: 700; } .tag.ok { color: var(--ok); } .tag.bad { color: var(--bad); }
   .empty { color: var(--muted); font-size: 13.5px; margin: 8px 0 0; }
-  .attackOnly { display: none; } body.attacker .attackOnly { display: flex; }
   body.attacker #ledgerPanel { border-color: #e9b8b3; box-shadow: 0 0 0 2px #fde9e7; }
   td input.tamper { font-family: var(--mono); font-size: 12.5px; border-color: #e9b8b3; background: #fff8f7; }
+  /* failures, activity, scenarios */
+  #banner li[data-seq], #banner li[data-row] { cursor: pointer; text-decoration: underline dotted; }
+  .attackOnly { display: none; } body.attacker .attackOnly { display: flex; }
+  #grid tr.bad td { background: var(--bad-bg); }
+  #grid tr.bad td input { color: var(--bad); }
+  .n.untrusted rect { stroke: var(--bad); stroke-dasharray: 3 2; }
+  .walk { width: 100%; font: 12px var(--mono); margin-top: 6px; }
+  .walk td { padding: 2px 6px; border-bottom: 1px solid #eef0f4; }
+  .walk tr.bad td { background: var(--bad-bg); color: var(--bad); }
+  .walk .mark { font-weight: 700; } .walk .mark.ok { color: var(--ok); } .walk .mark.bad { color: var(--bad); }
+  .peakcmp { font: 12px var(--mono); margin: 4px 0 0 18px; color: var(--muted); }
+  .peakcmp .bad { color: var(--bad); font-weight: 600; } .peakcmp .ok { color: var(--ok); }
+  #log { list-style: none; margin: 8px 0 0; padding: 0; font-size: 13px; max-height: 260px; overflow: auto; }
+  #log li { padding: 4px 6px; border-left: 3px solid var(--ok); margin-bottom: 4px; background: #fafbfc; }
+  #log li.bad { border-color: var(--bad); background: var(--bad-bg); }
+  #log li.err { border-color: var(--sib); background: var(--sib-bg); }
+  #log .when { color: var(--muted); font: 11px var(--mono); margin-right: 6px; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .chips button { font: 12px var(--mono); padding: 3px 8px; background: #f3f5f8; }
+  #out { margin-top: 8px; max-height: 260px; overflow: auto; }
+  #out .msg { font: 12.5px/1.4 var(--mono); white-space: pre-wrap; color: var(--muted); margin: 0; }
+  #out .msg.err { color: var(--bad); }
+  #out table { font: 12px var(--mono); }
+  #out caption { text-align: left; font: 600 13px system-ui, sans-serif; padding: 4px 0; }
+  #attackPanel { grid-column: 1 / -1; border-color: #e9b8b3; display: none; }
+  body.attacker #attackPanel { display: block; }
+  .scenarios { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; margin-top: 8px; }
+  .scenarios button { text-align: left; padding: 8px 10px; }
+  .scenarios button b { display: block; color: var(--bad); }
+  .scenarios button span { font-size: 12.5px; color: var(--muted); }
+  #checkpoints li, #receipts li { display: block; }
+  .opts { display: flex; align-items: center; gap: 6px; font-size: 14px; }
 </style>
 </head>
 <body>
@@ -102,8 +130,9 @@
   <h1>sqlite-ledger</h1>
   <span class="sub">Tamper-evident audit trail for SQLite, with Merkle proofs</span>
   <span class="pill" id="backendKind">loading…</span>
-  <label class="switch"><input type="checkbox" id="attacker"> Attacker mode</label>
+  <label class="opts" title="Applies on reset: ledger_init('{&quot;erasable&quot;: true}') before tracking"><input type="checkbox" id="erasable"> Erasable ledger</label>
   <button id="reset">Reset demo</button>
+  <label class="switch"><input type="checkbox" id="attacker"> Attacker mode</label>
 </header>
 
 <div id="banner" class="ok">Loading SQLite…</div>
@@ -111,7 +140,7 @@
 <main>
   <section id="appPanel">
     <h2>Application database</h2>
-    <p class="hint">Surgical case logs (synthetic), in SQLite compiled to WebAssembly with the ledger extension built in. Edit a cell, add or delete a case, run SQL, or drop a CSV or JSON file here. Every change to a tracked table is logged by the extension's triggers. In attacker mode, cell edits bypass the ledger.</p>
+    <p class="hint">Surgical case logs (synthetic), in SQLite compiled to WebAssembly with the ledger extension built in. Edit a cell, add, delete or erase a row, see a row's history, run SQL, or drop a CSV or JSON file here. Every change to a tracked table is logged by the extension's triggers.</p>
     <div class="row attackOnly" style="margin:0 0 10px">
       <strong style="color:var(--bad)">Attacker mode: edits, adds, deletes and SQL here skip the ledger.</strong>
     </div>
@@ -121,42 +150,37 @@
       <label class="filebtn">Import CSV / JSON<input type="file" id="file" accept=".csv,.tsv,.json,.txt" multiple hidden></label>
       <button id="generate">Generate 10 cases</button>
       <button id="loadSample">Load 6 sample cases</button>
+      <button id="trackToggle"></button>
       <span class="hint" style="margin:0">or drag a file onto this panel</span>
     </div>
     <div class="row">
       <input type="text" id="sql" placeholder="Run any SQL, e.g. UPDATE case_logs SET status = 'verified' WHERE id = 3" spellcheck="false">
       <button id="runSql">Run SQL</button>
     </div>
-    <pre id="sqlOut"></pre>
+    <div class="chips" id="chips"></div>
+    <div id="out"></div>
+  </section>
+
+  <section id="attackPanel">
+    <h2 style="color:var(--bad)">Attacks <span class="mono">(write access to the file, plain SQLite, no extension)</span></h2>
+    <p class="hint">Each attack works on the database file without the extension, then reopens it. If no checkpoint is published yet, one is published first, so you can see what an outside copy catches that <span class="mono">ledger_check()</span> alone cannot. You can also edit cells (they bypass the ledger) and entry JSON in the ledger below.</p>
+    <label class="opts"><input type="checkbox" id="smart"> Careful attacker for manual edits: rebuild the tree after an entry edit, and a delete cuts the log from that entry on</label>
+    <div class="scenarios" id="scenarios"></div>
   </section>
 
   <section id="treePanel">
     <h2>Merkle mountain range over the ledger</h2>
-    <p class="hint">Each leaf hashes one ledger entry with its position. Parents hash their two children. The ledger is a row of perfect trees; their tops, the peaks, together commit to the whole history. Leaves come from <span class="mono">_ledger</span>, parents from <span class="mono">_ledger_mmr</span>.</p>
+    <p class="hint">Each leaf hashes one ledger entry with its position. Parents hash their two children. The ledger is a row of perfect trees; their tops, the peaks, together commit to the whole history. Leaves come from <span class="mono">_ledger</span>, parents from <span class="mono">_ledger_mmr</span>. Click a node or a ledger entry.</p>
     <div id="treeWrap"></div>
     <div class="legend">
       <span><span class="sw" style="background:var(--ok-bg);border-color:var(--ok)"></span>matches its children</span>
       <span><span class="sw" style="background:var(--path-bg);border-color:var(--path)"></span>selected entry's path</span>
       <span><span class="sw" style="background:var(--sib-bg);border-color:var(--sib)"></span>proof hashes</span>
-      <span><span class="sw" style="background:var(--bad-bg);border-color:var(--bad)"></span>tampered</span>
+      <span><span class="sw" style="background:var(--bad-bg);border-color:var(--bad)"></span>doesn't match / flagged</span>
+      <span><span class="sw" style="background:#fff;border-color:var(--bad);border-style:dashed"></span>above a break: can't be trusted</span>
     </div>
     <div id="peaks"></div>
     <div id="proof"></div>
-  </section>
-
-  <section id="ledgerPanel">
-    <h2>Ledger <span class="mono">(_ledger table, inside the database)</span></h2>
-    <p class="hint">Append-only through SQL: deterministic CBOR entries, decoded with <span class="mono">ledger_changes()</span> and <span class="mono">ledger_entry_json()</span>. Transactions (T), tracking (K) and schema changes (S) are entries too. Click an entry to see its proof. In attacker mode, edit an entry's JSON to rewrite its bytes.</p>
-    <div class="row attackOnly" style="margin:0 0 10px">
-      <strong style="color:var(--bad)">Attacker has write access to the file, and plain SQLite without the extension.</strong>
-      <label class="switch" style="font-weight:400"><input type="checkbox" id="smart"> Careful attacker: rebuild the tree after an edit, and delete cuts the log from that entry on</label>
-    </div>
-    <div class="scroll" id="ledgerScroll">
-      <table id="ledgerTable">
-        <thead><tr><th>#</th><th>Time</th><th>Op</th><th>Table</th><th>Key</th><th>Change</th><th>Hash</th><th></th></tr></thead>
-        <tbody></tbody>
-      </table>
-    </div>
   </section>
 
   <section id="auditorPanel">
@@ -164,10 +188,24 @@
     <p class="hint">The database owner cannot change what is stored here. A checkpoint is the size and peaks. A receipt is one entry with its proof and peaks. Each is checked with <span class="mono">ledger_verify_consistency()</span>: is today's ledger an append-only extension of the one they saw?</p>
     <div class="row" style="margin-top:0">
       <button class="primary" id="checkpoint">Publish checkpoint</button>
-      <span class="hint" style="margin:0">Save a receipt with the button on any ledger entry.</span>
+      <button id="checkpointFile" title="ledger_checkpoint(path): a compact copy of the database plus a logged receipt">Checkpoint file</button>
     </div>
     <ul class="list" id="checkpoints"></ul>
     <ul class="list" id="receipts"></ul>
+    <h2 style="margin-top:14px">Activity</h2>
+    <p class="hint">Every action, and what <span class="mono">ledger_check()</span> and the auditor said right after it.</p>
+    <ul id="log"></ul>
+  </section>
+
+  <section id="ledgerPanel">
+    <h2>Ledger <span class="mono">(_ledger table, inside the database)</span></h2>
+    <p class="hint">Append-only through SQL: deterministic CBOR entries, decoded with <span class="mono">ledger_changes()</span> and <span class="mono">ledger_entry_json()</span>. Transactions (T), tracking (K), schema changes (S), rewinds (R), erasures (E) and checkpoints (C) are entries too. Click an entry to see its proof. <span class="mono">Rewind</span> undoes everything after an entry with <span class="mono">ledger_rewind()</span>; it must be the last entry of a transaction.</p>
+    <div class="scroll" id="ledgerScroll">
+      <table id="ledgerTable">
+        <thead><tr><th>#</th><th>Time</th><th>Op</th><th>Table</th><th>Key</th><th>Change</th><th>Leaf hash</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
   </section>
 </main>
 

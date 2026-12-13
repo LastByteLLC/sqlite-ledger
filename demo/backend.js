@@ -4,7 +4,7 @@
 
 import { toHex, fromHex, buildMmr } from './merkle.js';
 
-const TYPES = ['init', 'insert', 'update', 'delete', 'schema', 'track', 'untrack', 'rewind', 'txn', 'erase'];
+const TYPES = ['init', 'insert', 'update', 'delete', 'schema', 'track', 'untrack', 'rewind', 'txn', 'erase', 'checkpoint'];
 const DDL = /^\s*(create|alter|drop)\b/i;
 const qid = (id) => '"' + String(id).replace(/"/g, '""') + '"';
 const split32 = (bytes) => Array.from({ length: bytes.length / 32 }, (_, i) => toHex(bytes.subarray(i * 32, i * 32 + 32)));
@@ -66,6 +66,34 @@ export async function createBackend(initSqlJs, wasmDir = 'vendor/') {
   const rows = (tbl) => db.exec(`SELECT rowid AS __rowid, * FROM ${qid(tbl)}`)[0] || { columns: [], values: [] };
   const tracked = () =>
     hasLedger() ? all('SELECT name FROM _ledger_tables WHERE active = 1').map((r) => r.name) : [];
+
+  // A row's key as the ledger names it: the PRIMARY KEY value, or a JSON array for a
+  // composite key.
+  function rowKey(tbl, rowid) {
+    const pk = columns(tbl).filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk);
+    if (!pk.length) return rowid;
+    const [vals] = db.exec(`SELECT ${pk.map((c) => qid(c.name)).join(', ')} FROM ${qid(tbl)} WHERE rowid = ?`, [rowid])[0].values;
+    return vals.length === 1 ? vals[0] : JSON.stringify(vals);
+  }
+  const history = (tbl, key) => all('SELECT * FROM ledger_history(?, ?)', [tbl, key]);
+  const erase = (tbl, key, reason) => one('SELECT ledger_erase(?, ?, ?)', [tbl, key, reason]);
+  const rewind = (seq, reason) => one('SELECT ledger_rewind(?, ?)', [seq, reason]);
+  const setTracked = (tbl, on) => one(`SELECT ${on ? 'ledger_track' : 'ledger_untrack'}(?)`, [tbl]);
+  const peaksAt = (size) => split32(one('SELECT ledger_peaks(?)', [size]));
+  function consistencyProof(oldSize) {
+    const size = one('SELECT ledger_size()');
+    return { from: oldSize, to: size, proof: split32(one('SELECT ledger_consistency(?, ?)', [oldSize, size])) };
+  }
+  // ledger_checkpoint writes a compact copy of the database to a file (here in sql.js's
+  // in-memory file system) and logs a receipt for it.
+  let files = 0;
+  function checkpointFile() {
+    const path = `/checkpoint-${++files}.sqlite`;
+    const seq = one('SELECT ledger_checkpoint(?)', [path]);
+    return { path, seq, ok: one('SELECT ledger_checkpoint_verify(?)', [path]) === 1 };
+  }
+  const checkFile = (path) => JSON.parse(one('SELECT ledger_check(?)', [path]));
+  const checkpointVerify = (path) => one('SELECT ledger_checkpoint_verify(?)', [path]) === 1;
 
   // Application SQL. Once a ledger exists, schema changes must go through ledger_exec.
   // Tables it creates are tracked; a table without a PRIMARY KEY can't be, and says so.
@@ -151,7 +179,9 @@ export async function createBackend(initSqlJs, wasmDir = 'vendor/') {
       if (last) p.seq = last.seq;
     }
     const stored = new Map(all(hasLedger() ? 'SELECT idx, hash FROM _ledger_mmr' : 'SELECT 1 WHERE 0').map((r) => [r.idx, toHex(r.hash)]));
-    const mmr = buildMmr(list.map((e) => e.entry), stored);
+    const bySeq = [];
+    for (const e of list) bySeq[e.seq] = e.entry;
+    const mmr = buildMmr(bySeq, stored);
     const peaks = size ? split32(one('SELECT ledger_peaks()')) : [];
 
     const checkpoints = auditor.checkpoints.map((c) => ({ ...c, ok: consistent(size, c.size, c.peaks) }));
@@ -170,7 +200,7 @@ export async function createBackend(initSqlJs, wasmDir = 'vendor/') {
 
   // Someone with write access to the file and plain SQLite (no extension): drop the
   // triggers in the way, change the file, put the triggers back.
-  function asAttacker(fn) {
+  function asAttacker(fn, keepDropped = []) {
     const bytes = db.export();
     db.run('SELECT demo_extension(0)');
     let raw;
@@ -180,10 +210,10 @@ export async function createBackend(initSqlJs, wasmDir = 'vendor/') {
       db.run('SELECT demo_extension(1)');
     }
     try {
-      const triggers = all(`SELECT sql FROM sqlite_master WHERE type = 'trigger'`, [], raw);
+      const triggers = all(`SELECT name, sql FROM sqlite_master WHERE type = 'trigger'`, [], raw);
       for (const t of all(`SELECT name FROM sqlite_master WHERE type = 'trigger'`, [], raw)) raw.run(`DROP TRIGGER ${qid(t.name)}`);
       fn(raw);
-      for (const t of triggers) raw.run(t.sql);
+      for (const t of triggers) if (!keepDropped.includes(t.name)) raw.run(t.sql);
       open(raw.export());
     } finally {
       raw.close();
@@ -197,6 +227,14 @@ export async function createBackend(initSqlJs, wasmDir = 'vendor/') {
     }
   };
   const attacker = {
+    corruptNode(index) {
+      asAttacker((raw) => raw.run('UPDATE _ledger_mmr SET hash = zeroblob(32) WHERE idx = ?', [index]));
+    },
+    // Remove the tracking triggers and leave them off: later changes go unlogged.
+    stripTriggers(tbl) {
+      const names = all(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? AND name GLOB '_ledger_*'`, [tbl]).map((r) => r.name);
+      asAttacker(() => {}, names);
+    },
     editRow(tbl, rowid, col, value) {
       asAttacker((raw) => raw.run(`UPDATE ${qid(tbl)} SET ${qid(col)} = ? WHERE rowid = ?`, [value, rowid]));
     },
@@ -229,10 +267,23 @@ export async function createBackend(initSqlJs, wasmDir = 'vendor/') {
     kind: 'sql.js + sqlite-ledger',
     sqliteVersion: () => one('SELECT sqlite_version()'),
     ledgerVersion: () => one('SELECT ledger_version()'),
-    reset: () => open(),
+    reset(erasable) {
+      open();
+      if (erasable) db.run(`SELECT ledger_init('{"erasable": true}')`);
+    },
     run,
     tables,
     tracked,
+    rowKey,
+    history,
+    erase,
+    rewind,
+    setTracked,
+    peaksAt,
+    consistencyProof,
+    checkpointFile,
+    checkFile,
+    checkpointVerify,
     columns,
     rows,
     entries,
