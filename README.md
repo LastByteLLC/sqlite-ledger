@@ -10,9 +10,10 @@ the log takes O(log n) hashes, and so does proving that a newer log only appends
 
 > **Status: pre-alpha.** Working: `ledger_init`, `ledger_track` / `ledger_untrack` (every
 > INSERT, UPDATE and DELETE on a tracked table is logged), `ledger_exec` (schema changes),
-> `ledger_entry_json`, `ledger_check`, `ledger_rewind`, `ledger_size`, `ledger_peaks`, and the proof functions. The
-> Merkle Mountain Range passes the IETF working group's vectors. Not yet: erase and the query
-> functions.
+> `ledger_entry_json`, `ledger_check`, `ledger_rewind`, `ledger_changes`, `ledger_history`,
+> `ledger_size`, `ledger_peaks`, and the proof functions. The Merkle Mountain Range passes the
+> IETF working group's vectors. Not yet: erase, `ledger_diff`, `ledger_as_of`,
+> `ledger_changeset`. Known issues: [docs/ISSUES.md](docs/ISSUES.md).
 > The API below is the design target and may change.
 
 ## Quick start
@@ -47,7 +48,7 @@ SELECT ledger_untrack('accounts');       -- the existing ledger is kept
 
 -- Every change lands in the append-only _ledger table as a CBOR entry; seq is the leaf index.
 SELECT * FROM ledger_changes(0);         -- change feed: seq, txn, ts, op, tbl, key, old, new
-SELECT * FROM ledger_history('accounts', 42);
+SELECT * FROM ledger_history('accounts', 42);  -- composite keys: '[1, "x"]'
 SELECT * FROM ledger_diff(500, 1000);    -- net change per row between two points
 SELECT * FROM ledger_as_of('accounts', 500);
 SELECT ledger_changeset(500, 1000);      -- SQLite session-extension changeset BLOB
@@ -235,6 +236,7 @@ src/schema.c         ledger_exec, the DDL authorizer, and detection of unlogged 
 src/entry_json.c     ledger_entry_json adapter over the canonical codec
 src/check.c          ledger_check (entries, tree, vault, schema, a replay of each table) and
                      ledger_rewind
+src/query.c          ledger_changes, ledger_history (table-valued functions)
 src/codec.c, codec.h entry encoder and canonical-CBOR check (no SQLite)
 src/ledger_int.h     interface between the extension's modules
 vendor/sha-2/        vendored SHA-256 (with its LICENSE.md)
@@ -252,6 +254,7 @@ test/sql/*.sql       SQL tests (run against the test build, build/ledger_test)
 test/test_store.c    storage: appends checked against an independent rebuild of the tree
 docs/DESIGN.md       design decisions, build order, open decisions
 docs/FORMAT.md       exact hashing and proof formats
+docs/ISSUES.md       pending issues, limits and edge cases
 .github/workflows/   CI: lint; build/test on Linux (gcc, clang) and macOS (clang); sanitizers;
                      fuzzing; wasm32 build and tests
 ```

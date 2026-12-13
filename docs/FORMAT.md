@@ -179,4 +179,9 @@ JSON strings and numbers. BLOBs and invalid UTF-8 text use `{"$b":"<base64>"}`.
 A row payload commitment uses `{"$commit":"<base64>"}` because the original row values
 are separate from the entry. Positive bignums use `{"$uint":"<base64>"}` with a
 big-endian unsigned magnitude. Non-finite reals use `{"$real":"<name>"}`, with
-`Infinity`, `-Infinity`, or `NaN` as the name.
+`Infinity`, `-Infinity`, or `NaN` as the name. Finite reals always have a decimal point or
+exponent (`1.0`), use the fewest of 15–17 significant digits that read back exactly (`0.1`), and
+keep the sign of zero (`-0.0`).
+
+`ledger_changes` and `ledger_history` write values the same way (one renderer,
+`src/entry_json.c`).

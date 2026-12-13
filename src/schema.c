@@ -26,7 +26,7 @@ static int failf(char **err, int rc, const char *msg) {
 /* Changed objects, ordered by name then type. A table that disappears and one that appears
  * with the same root page is a rename. */
 static const char DIFF_SQL[] =
-    "WITH now AS (" CURRENT_SCHEMA "), was AS (SELECT * FROM _ledger_schema), "
+    "WITH now AS (" CURRENT_SCHEMA "), was AS (SELECT * FROM main._ledger_schema), "
     "gone AS (SELECT * FROM was WHERE NOT EXISTS "
     "  (SELECT 1 FROM now WHERE now.type = was.type AND now.name = was.name)), "
     "new AS (SELECT * FROM now WHERE NOT EXISTS "
@@ -46,7 +46,7 @@ static const char DIFF_SQL[] =
 
 int schema_save_version(ledger *L) {
     return ledger_write(L,
-                        "INSERT OR REPLACE INTO _ledger_meta(key, value) "
+                        "INSERT OR REPLACE INTO main._ledger_meta(key, value) "
                         "SELECT 'schema_version', schema_version FROM main.pragma_schema_version",
                         0, NULL, NULL, NULL);
 }
@@ -57,7 +57,8 @@ static int copy_schema_item(sqlite3_stmt *st, codec_schema_item *it) {
     for (int i = 0; i < 5; i++) {
         if (sqlite3_column_type(st, i) != SQLITE_NULL) {
             const unsigned char *s = sqlite3_column_text(st, i);
-            if (!s || !(*fields[i] = sqlite3_mprintf("%s", s)))
+            *fields[i] = s ? sqlite3_mprintf("%s", s) : NULL;
+            if (!*fields[i])
                 return SQLITE_NOMEM;
         }
     }
@@ -95,11 +96,12 @@ int schema_sync(ledger *L, const char *stmt, int log, char **err) {
             continue;
         char *sql = NULL;
         if (it->old_name)
-            sql = sqlite3_mprintf("UPDATE _ledger_tables SET name = %Q WHERE active AND name = %Q",
-                                  it->name, it->old_name);
+            sql = sqlite3_mprintf(
+                "UPDATE main._ledger_tables SET name = %Q WHERE active AND name = %Q", it->name,
+                it->old_name);
         else if (!it->new_sql)
-            sql = sqlite3_mprintf("UPDATE _ledger_tables SET active = 0 WHERE active AND name = %Q",
-                                  it->name);
+            sql = sqlite3_mprintf(
+                "UPDATE main._ledger_tables SET active = 0 WHERE active AND name = %Q", it->name);
         else
             continue;
         rc = sql ? ledger_write(L, sql, 0, NULL, NULL, NULL) : SQLITE_NOMEM;
@@ -119,9 +121,10 @@ int schema_sync(ledger *L, const char *stmt, int log, char **err) {
         }
     }
     if (rc == SQLITE_OK)
-        rc = ledger_write(L, "DELETE FROM _ledger_schema", 0, NULL, NULL, NULL);
+        rc = ledger_write(L, "DELETE FROM main._ledger_schema", 0, NULL, NULL, NULL);
     if (rc == SQLITE_OK)
-        rc = ledger_write(L, "INSERT INTO _ledger_schema " CURRENT_SCHEMA, 0, NULL, NULL, NULL);
+        rc =
+            ledger_write(L, "INSERT INTO main._ledger_schema " CURRENT_SCHEMA, 0, NULL, NULL, NULL);
     /* Triggers made for an older table would log the wrong columns. Remake them, unless
      * called from a trigger (DDL isn't safe there): then refuse the write. */
     if (rc == SQLITE_OK)
@@ -149,7 +152,7 @@ int schema_check(ledger *L, char **err) {
     int rc =
         sqlite3_prepare_v2(L->db,
                            "SELECT (SELECT schema_version FROM main.pragma_schema_version) IS NOT "
-                           "(SELECT value FROM _ledger_meta WHERE key = 'schema_version')",
+                           "(SELECT value FROM main._ledger_meta WHERE key = 'schema_version')",
                            -1, &st, NULL);
     if (rc != SQLITE_OK)
         return SQLITE_OK; /* no ledger: ledger_append reports that */
@@ -209,7 +212,7 @@ static int authorize(void *p, int code, const char *x, const char *y, const char
         return SQLITE_DENY;
     if (code == SQLITE_PRAGMA && x && y && !sqlite3_stricmp(x, "recursive_triggers") &&
         sqlite3_stricmp(y, "on") && sqlite3_stricmp(y, "true") && sqlite3_stricmp(y, "yes") &&
-        strcmp(y, "1"))
+        strcmp(y, "1") != 0)
         return SQLITE_DENY;
     if (is_ddl(code) && L->ddl != LEDGER_DDL_INTERNAL &&
         (ledger_name(code == SQLITE_ALTER_TABLE ? NULL : x) || ledger_name(y)))

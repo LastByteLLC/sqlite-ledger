@@ -81,9 +81,65 @@ typedef struct {
 int table_describe(sqlite3 *db, const char *name, ledger_table *t, char **err);
 void table_free(ledger_table *t);
 
+/* ---- Reading entries back (check.c) ---- */
+
+/* Decode buffers and, in an erasable ledger, the vault lookup. Zero it, set L and erasable,
+ * and prepare vault with ledger_log_open; free with ledger_log_close. */
+typedef struct {
+    ledger *L;
+    int erasable;
+    codec_item *it, *pit; /* items of the entry and of its vault payload */
+    size_t cap, pcap;
+    uint8_t *ebuf, *pbuf; /* copies of the entry and of its vault payload */
+    size_t ecap, pbcap;
+    sqlite3_stmt *vault;
+} ledger_log;
+int ledger_log_open(ledger_log *g, ledger *L, int erasable);
+void ledger_log_close(ledger_log *g);
+
+/* Copies entry e into g->ebuf and decodes it into g->it. Returns the item count, or 0 if e
+ * isn't canonical CBOR or memory ran out. */
+size_t ledger_log_decode(ledger_log *g, const void *e, int len);
+
+/* A row change. INSERT: b = row; DELETE: a = row; UPDATE: a = old, b = new values of the
+ * columns set in mask. Values point into g's buffers until the next parse. */
+typedef struct {
+    int op;
+    sqlite3_int64 tbl;
+    codec_value *key, *a, *b;
+    int nkey, na, nb;
+    codec_item mask;
+} ledger_row;
+enum {
+    LEDGER_ROW_OK,
+    LEDGER_ROW_MALFORMED,
+    LEDGER_ROW_NO_VAULT, /* erased */
+    LEDGER_ROW_BAD_HASH,
+    LEDGER_ROW_BAD_PAYLOAD
+};
+
+/* Parses row-change entry seq, decoded into it[0..n). Returns LEDGER_ROW_*. On
+ * LEDGER_ROW_NO_VAULT, op, tbl, key and mask are set. Free r with ledger_row_free either way. */
+int ledger_parse_row(ledger_log *g, sqlite3_int64 seq, const codec_item *it, size_t n,
+                     ledger_row *r);
+void ledger_row_free(ledger_row *r);
+
+/* Bit i of an UPDATE's mask. */
+int ledger_mask_bit(const codec_item *m, int i);
+
+/* Registers ledger_changes and ledger_history (src/query.c). */
+int query_register(sqlite3 *db, ledger *L);
+
 /* Registers ledger_check and ledger_rewind. */
 int check_register(sqlite3 *db, ledger *L);
 int entry_json_register(sqlite3 *db);
+
+/* JSON (src/entry_json.c, FORMAT.md "JSON inspection"): a string; an SQLite value; and the
+ * decoded item at pos with its elements, returning the index after it (the item at index
+ * commitment, if any, is a row payload commitment). Items must come from codec_items. */
+void ledger_json_text(sqlite3_str *s, const uint8_t *p, size_t n);
+void ledger_json_value(sqlite3_str *s, const codec_value *v);
+size_t ledger_json_item(sqlite3_str *s, const codec_item *items, size_t pos, size_t commitment);
 
 /* Registers ledger_track, ledger_untrack and _ledger_append. */
 int track_register(sqlite3 *db, ledger *L);

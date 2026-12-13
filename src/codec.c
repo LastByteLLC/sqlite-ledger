@@ -490,12 +490,13 @@ static int list_values(const codec_item *it, size_t n, size_t pos) {
 
 static int init_fields(const codec_item *it, size_t n, size_t pos) {
     const char *options[] = {"erasable", "row_index"};
-    if (it[pos].kind != CI_ARRAY || it[pos++].count != 2 || n - pos < 6)
+    if (it[pos].kind != CI_ARRAY || it[pos].count != 2 || n - pos - 1 < 6)
         return 0;
+    pos++;
     for (size_t k = 0; k < 2; k++, pos += 3) {
         size_t len = strlen(options[k]);
         if (it[pos].kind != CI_ARRAY || it[pos].count != 2 || !value_type(it + pos + 1, CV_TEXT) ||
-            it[pos + 1].v.n != len || memcmp(it[pos + 1].v.p, options[k], len) ||
+            it[pos + 1].v.n != len || memcmp(it[pos + 1].v.p, options[k], len) != 0 ||
             it[pos + 2].kind != CI_BOOL)
             return 0;
     }
@@ -524,10 +525,10 @@ static size_t mask_count(const codec_item *it) {
     size_t count = 0;
     if (it->kind == CI_BIGNUM) {
         for (size_t i = 0; i < it->v.n; i++)
-            for (unsigned b = it->v.p[i]; b; b >>= 1)
+            for (unsigned b = it->v.p[i]; b; b >>= 1u)
                 count += b & 1u;
     } else {
-        for (uint64_t b = it->kind == CI_UINT ? it->u : (uint64_t)it->v.i; b; b >>= 1)
+        for (uint64_t b = it->kind == CI_UINT ? it->u : (uint64_t)it->v.i; b; b >>= 1u)
             count += (size_t)(b & 1u);
     }
     return count;

@@ -231,6 +231,45 @@ int main(int argc, char **argv) {
     CHECK(one(db, "SELECT ledger_check() = '[]'") == 1);
     CHECK(sqlite3_close(db) == SQLITE_OK);
     remove(path);
+
+    /* Temp tables named like the ledger's, made before the extension is loaded (after, the
+     * authorizer refuses them), must not capture its reads or writes. */
+    CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    static const char *const shadows[] = {"_ledger(seq, entry)",
+                                          "_ledger_meta(key, value)",
+                                          "_ledger_tables(tbl, name, active, sql)",
+                                          "_ledger_mmr(idx, hash)",
+                                          "_ledger_vault(seq, salt, payload)",
+                                          "_ledger_rowidx(tbl, key, seq)",
+                                          "_ledger_schema(type, name, tbl_name, rootpage, sql)",
+                                          "_ledger_columns(tbl, seq, cols, keys)"};
+    for (size_t k = 0; k < sizeof shadows / sizeof *shadows; k++) {
+        char *sql = sqlite3_mprintf("CREATE TEMP TABLE %s", shadows[k]);
+        exec(db, sql);
+        sqlite3_free(sql);
+    }
+    exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
+    CHECK(sqlite3_load_extension(db, argv[1], "sqlite3_ledger_init", NULL) == SQLITE_OK);
+    exec(db, "SELECT ledger_init('{\"erasable\": true}')");
+    exec(db, "SELECT ledger_track('t')");
+    exec(db, "INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+    exec(db, "UPDATE t SET v = 'B' WHERE id = 2");
+    exec(db, "SELECT ledger_exec('ALTER TABLE t ADD COLUMN w')");
+    exec(db, "DELETE FROM t WHERE id = 1");
+    CHECK(one(db, "SELECT (SELECT count(*) FROM temp._ledger) + (SELECT count(*) FROM "
+                  "temp._ledger_meta) + (SELECT count(*) FROM temp._ledger_tables) + (SELECT "
+                  "count(*) FROM temp._ledger_mmr) + (SELECT count(*) FROM temp._ledger_vault) + "
+                  "(SELECT count(*) FROM temp._ledger_rowidx) + (SELECT count(*) FROM "
+                  "temp._ledger_schema) + (SELECT count(*) FROM temp._ledger_columns)") == 0);
+    CHECK(one(db, "SELECT group_concat(op) = 'track,insert,insert,update,schema,delete' "
+                  "FROM ledger_changes(0)") == 1);
+    CHECK(one(db, "SELECT count(*) FROM ledger_history('t', 1)") == 2);
+    CHECK(one(db, "SELECT ledger_check() = '[]'") == 1);
+    CHECK(one(db, "SELECT ledger_rewind(ledger_size() - 2, 'undo')") == 1);
+    CHECK(one(db, "SELECT count(*) FROM main.t") == 2);
+    CHECK(one(db, "SELECT ledger_check() = '[]' AND length(ledger_peaks()) > 0") == 1);
+    CHECK(sqlite3_close(db) == SQLITE_OK);
     sqlite3_close(keep);
 
     printf("ok - storage: %llu entries in %d transactions match an independent rebuild\n",

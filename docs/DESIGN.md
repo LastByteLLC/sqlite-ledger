@@ -25,6 +25,9 @@ use it; this file covers the decisions behind it, the order of the work, and wha
 - **Ordinary writes can't skip the log.** Tracked tables' triggers call `ledger_append()`, which
   only exists while the extension is loaded. On a connection without the extension, a write to a
   tracked table fails with `no such function`.
+- **Temp tables can't intercept the ledger.** All of the extension's SQL names its tables as
+  `main._ledger…`, so a `temp` table with the same name (made before the extension was loaded;
+  afterwards the authorizer refuses it) is never read or written. Tested in `test/test_store.c`.
 - **Detected, not prevented:** dropping triggers from a connection without the extension, editing
   the file directly, or rewriting the ledger. `ledger_check()` finds the first two. Peaks recorded
   outside the database (`ledger_verify_consistency`) find the third.
@@ -200,6 +203,7 @@ comes from `sqlite3_randomness`, which also works on wasm. The salt and `cbor(P)
 ```sql
 _ledger_meta(key TEXT PRIMARY KEY, value)                -- cached config, schema_version, ...
 _ledger_schema(type, name, tbl_name, rootpage, sql)      -- sqlite_schema as last logged
+_ledger_columns(tbl, seq, cols, keys)                    -- column names per trigger version
 _ledger(seq INTEGER PRIMARY KEY, entry BLOB NOT NULL)    -- seq = 0-based leaf index
 _ledger_mmr(idx INTEGER PRIMARY KEY, hash BLOB NOT NULL) -- interior nodes only
 _ledger_vault(seq INTEGER PRIMARY KEY, salt BLOB NOT NULL, payload BLOB NOT NULL)  -- erasable only
@@ -297,20 +301,7 @@ Rewinding a rewind works, because it is just more entries. Cost is O(changes sin
   accumulator at `size_before`. It does not check that the entries in between are the exact
   inverse; replaying the tables already checks the values.
 
-**Rewind issues and edge cases (to decide):**
-
-| # | Issue | Now | Options |
-|---|-------|-----|---------|
-| R1 | Any `SCHEMA`, `TRACK` or `UNTRACK` in the range blocks it, even `CREATE INDEX` or a change to an untracked table | Refused | Only block entries that change a tracked table's columns, or that track or untrack one |
-| R2 | The application's triggers fire on the undo writes. An `AFTER DELETE` audit trigger adds rows the target state didn't have (logged, so `ledger_check()` passes). A trigger that writes to a table a later undo touches can make that undo fail (then nothing is written) | Documented | Refuse when tracked tables have other triggers; or `SQLITE_DBCONFIG_ENABLE_TRIGGER` off and log directly, but FK actions still need logging |
-| R3 | `ON DELETE/UPDATE CASCADE` and `SET NULL` actions fire on undo writes too. The usual cases work (tested: a cascade delete is undone), because the cascade's own changes were logged and are undone first. Odd cases fail closed | Documented | — |
-| R4 | Rowid tables whose primary key isn't `INTEGER PRIMARY KEY`: a re-inserted row gets a new rowid (the rowid isn't logged) | Documented | Log the rowid; or recommend `WITHOUT ROWID` |
-| R5 | `AUTOINCREMENT` counters (`sqlite_sequence`) aren't rewound, so new keys stay above the undone ones | Documented; usually wanted | — |
-| R6 | Inside the caller's transaction, `defer_foreign_keys` stays on until its `COMMIT` (turning it off would forget pending violations) | Documented | — |
-| R7 | Rewinding into the middle of a transaction is allowed: the target can be any entry | Allowed | Restrict to `TXN` boundaries |
-| R8 | One prepared statement per undone change; the table is described again whenever the table changes from one entry to the next | ponytail | Cache statements per table if step 14 shows it matters |
-| R9 | The undo writes are ordinary logged changes, so a later `ledger_rewind` can't tell them from the application's | By design (like `git revert`) | — |
-
+Open issues and edge cases: R1–R9 in [ISSUES.md](ISSUES.md).
 
 ## Query functions
 
@@ -325,6 +316,35 @@ non-finite value representations.
 | `ledger_diff(a, b)` | tbl, key, net op, old, new | Fold the changes between `a` and `b` into one net change per key |
 | `ledger_as_of(tbl, seq)` | key, row | Live table minus the changes after `seq`; checkpoints speed it up |
 | `ledger_changeset(a, b)` | BLOB | SQLite's changeset format, written by the extension (the session API is not available to loadable extensions) |
+
+### As built: `ledger_changes`, `ledger_history` (step 9)
+
+Table-valued functions (eponymous virtual tables, `src/query.c`), tested in `test/sql/query.sql`
+and `query_erasable.sql`:
+
+```sql
+SELECT * FROM ledger_changes(since_seq);  -- entries after since_seq; no argument: all
+SELECT * FROM ledger_history('t', 42);    -- one-column key: the value
+SELECT * FROM ledger_history('w', '[1, "x"]');  -- composite key: a JSON array, in key order
+```
+
+- Columns `seq, txn, ts, op, tbl, key, old, new`. `txn` is the seq of the transaction's `TXN`
+  entry, `ts` its timestamp. `INIT` and `TXN` entries are not rows. `op` is `insert`, `update`,
+  `delete`, `schema`, `track`, `untrack`, `rewind` or `erase`.
+- `key` is a JSON array. Row changes: `old`/`new` are objects keyed by column name (an
+  UPDATE's hold the changed columns only). Other entries: `new` is a JSON array of the entry's
+  fields after the type.
+- JSON values are written as `ledger_entry_json` writes them (FORMAT.md, "JSON inspection"):
+  BLOBs and non-UTF-8 text `{"$b": "<base64>"}` (decision R), infinities
+  `{"$real": "Infinity"}`, reals with a decimal point and the fewest exact digits. Row data that was erased
+  (no vault row) is `{"$erased": true}`; a vault row that doesn't match its hash is an error.
+- **Column names at the time of the change.** An entry's values follow the column list of the
+  triggers that logged it. Whenever triggers are made, the extension records that list (and the
+  key's column positions) in `_ledger_columns`, keyed by table and the seq it applies from.
+  Rows logged by `ledger_track`'s snapshot come just before the first version and use it.
+- `ledger_history` finds a row before and after a primary-key change. With the row index it
+  reads only that row's entries; without, it decodes the whole log.
+- Open issues: Q1–Q11 in [ISSUES.md](ISSUES.md).
 
 ## Build order
 
@@ -342,8 +362,8 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 | 5 | Schema logging: `ledger_exec`, authorizer, fallback detection | 4 | Done (`src/schema.c`, `test/sql/schema.sql`) |
 | 6 | Proofs: `ledger_size`, `ledger_peaks`, `ledger_prove`, `ledger_consistency`, `ledger_verify_*` | 1, 3 | Done (`src/proof.c`) |
 | 7 | `ledger_check()` | 4–6 | Done (`src/check.c`); tamper tests in `test/sql/check_tamper.sql`, `check_erasable.sql` |
-| 8 | `ledger_rewind()` | 5, 7 | Done (`src/check.c`); open issues R1–R9 under Rewind |
-| 9 | `ledger_changes`, `ledger_history` | 4 | Alongside 5–8 |
+| 8 | `ledger_rewind()` | 5, 7 | Done (`src/check.c`); open issues R1–R9 in ISSUES.md |
+| 9 | `ledger_changes`, `ledger_history` | 4 | Done (`src/query.c`); open issues Q1–Q11 in ISSUES.md |
 | 10 | `ledger_diff`, `ledger_as_of` | 9 | |
 | 11 | `ledger_changeset` | 10 | Checked against SQLite's session extension in a test-only build |
 | 12 | `ledger_erase` | 7, 8 | |

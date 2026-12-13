@@ -1,12 +1,14 @@
-/* Render the same canonical entry items consumed by ledger_check and rewind. */
+/* JSON for entries and values: ledger_entry_json, and the renderer ledger_changes and
+ * ledger_history share (FORMAT.md, "JSON inspection"). */
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "codec.h"
 #include "ledger_int.h"
 SQLITE_EXTENSION_INIT3
 
-static void quoted(sqlite3_str *s, const uint8_t *p, size_t n) {
+void ledger_json_text(sqlite3_str *s, const uint8_t *p, size_t n) {
     sqlite3_str_appendchar(s, 1, '"');
     for (size_t i = 0; i < n; i++) {
         unsigned ch = p[i];
@@ -25,8 +27,8 @@ static void bytes(sqlite3_str *s, const char *key, const uint8_t *p, size_t n) {
     sqlite3_str_appendf(s, "{\"%s\":\"", key);
     for (size_t i = 0; i < n; i += 3) {
         unsigned a = p[i], b = i + 1 < n ? p[i + 1] : 0, c = i + 2 < n ? p[i + 2] : 0;
-        char group[] = {digits[a >> 2], digits[((a & 3u) << 4) | (b >> 4)],
-                        i + 1 < n ? digits[((b & 15u) << 2) | (c >> 6)] : '=',
+        char group[] = {digits[a >> 2u], digits[((a & 3u) << 4u) | (b >> 4u)],
+                        i + 1 < n ? digits[((b & 15u) << 2u) | (c >> 6u)] : '=',
                         i + 2 < n ? digits[c & 63u] : '='};
         sqlite3_str_append(s, group, 4);
     }
@@ -41,9 +43,17 @@ static void value_json(sqlite3_str *s, const codec_value *v, int commitment) {
     case CV_REAL:
         if (v->d == 0.0 && signbit(v->d))
             sqlite3_str_appendall(s, "-0.0");
-        else if (isfinite(v->d))
-            sqlite3_str_appendf(s, "%!.17g", v->d);
-        else
+        else if (isfinite(v->d)) {
+            /* The shortest of 15 to 17 digits that reads back exactly: 0.1, not
+             * 0.10000000000000001. ponytail: strtod follows the C locale (ISSUES.md Q11). */
+            char buf[40];
+            for (int digits = 15; digits <= 17; digits++) {
+                sqlite3_snprintf(sizeof buf, buf, "%!.*g", digits, v->d);
+                if (strtod(buf, NULL) == v->d)
+                    break;
+            }
+            sqlite3_str_appendall(s, buf);
+        } else
             sqlite3_str_appendf(s, "{\"$real\":\"%s\"}",
                                 isnan(v->d) ? "NaN"
                                 : v->d < 0  ? "-Infinity"
@@ -51,7 +61,7 @@ static void value_json(sqlite3_str *s, const codec_value *v, int commitment) {
         break;
     case CV_TEXT:
         if (codec_utf8(v->p, v->n))
-            quoted(s, v->p, v->n);
+            ledger_json_text(s, v->p, v->n);
         else
             bytes(s, "$b", v->p, v->n);
         break;
@@ -64,8 +74,10 @@ static void value_json(sqlite3_str *s, const codec_value *v, int commitment) {
     }
 }
 
+void ledger_json_value(sqlite3_str *s, const codec_value *v) { value_json(s, v, 0); }
+
 /* Traversal depth is bounded by the canonical CBOR decoder. */
-static size_t render(sqlite3_str *s, const codec_item *items, size_t pos, size_t commitment) {
+size_t ledger_json_item(sqlite3_str *s, const codec_item *items, size_t pos, size_t commitment) {
     const codec_item *it = &items[pos++];
     switch (it->kind) {
     case CI_ARRAY:
@@ -73,7 +85,7 @@ static size_t render(sqlite3_str *s, const codec_item *items, size_t pos, size_t
         for (size_t i = 0; i < it->count; i++) {
             if (i)
                 sqlite3_str_appendchar(s, 1, ',');
-            pos = render(s, items, pos, commitment);
+            pos = ledger_json_item(s, items, pos, commitment);
         }
         sqlite3_str_appendchar(s, 1, ']');
         break;
@@ -121,7 +133,7 @@ static void fn_entry_json(sqlite3_context *ctx, int argc, sqlite3_value **argv) 
         sqlite3_result_error(ctx, "ledger: invalid or noncanonical entry", -1);
     } else {
         sqlite3_str *s = sqlite3_str_new(sqlite3_context_db_handle(ctx));
-        render(s, items, 0, commitment);
+        ledger_json_item(s, items, 0, commitment);
         int rc = sqlite3_str_errcode(s);
         char *json = sqlite3_str_finish(s);
         if (rc != SQLITE_OK || !json) {

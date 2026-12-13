@@ -80,8 +80,8 @@ int ledger_read_node(void *ctx, uint64_t idx, uint8_t out[MMR_HASH]) {
     int leaf = mmr_index_height(idx) == 0;
     sqlite3_stmt **st = leaf ? &r->entry : &r->node;
     if (!*st && sqlite3_prepare_v2(r->db,
-                                   leaf ? "SELECT entry FROM _ledger WHERE seq = ?1"
-                                        : "SELECT hash FROM _ledger_mmr WHERE idx = ?1",
+                                   leaf ? "SELECT entry FROM main._ledger WHERE seq = ?1"
+                                        : "SELECT hash FROM main._ledger_mmr WHERE idx = ?1",
                                    -1, st, NULL) != SQLITE_OK)
         return 1;
     uint64_t key = leaf ? mmr_leaf_count(idx) : idx;
@@ -134,9 +134,9 @@ static int append_one(ledger *L, sqlite3_int64 seq, const uint8_t *entry, size_t
     if (n < 0)
         return fail(err, SQLITE_CORRUPT, "a tree node is missing or malformed; run ledger_check()");
 
-    int rc = insert(L, "INSERT INTO _ledger(seq, entry) VALUES (?1, ?2)", seq, entry, len);
+    int rc = insert(L, "INSERT INTO main._ledger(seq, entry) VALUES (?1, ?2)", seq, entry, len);
     for (int k = 1; rc == SQLITE_OK && k < n; k++)
-        rc = insert(L, "INSERT INTO _ledger_mmr(idx, hash) VALUES (?1, ?2)",
+        rc = insert(L, "INSERT INTO main._ledger_mmr(idx, hash) VALUES (?1, ?2)",
                     (sqlite3_int64)size + k, out + (size_t)k * MMR_HASH, MMR_HASH);
     return rc == SQLITE_OK ? rc : fail(err, rc, sqlite3_errmsg(L->db));
 }
@@ -150,7 +150,7 @@ static void on_rollback(void *p) { ((ledger *)p)->txn_open = 0; }
 
 int ledger_leaves(ledger *L, sqlite3_int64 *leaves, char **err) {
     sqlite3_stmt *st;
-    if (sqlite3_prepare_v2(L->db, "SELECT max(seq) FROM _ledger", -1, &st, NULL) != SQLITE_OK)
+    if (sqlite3_prepare_v2(L->db, "SELECT max(seq) FROM main._ledger", -1, &st, NULL) != SQLITE_OK)
         return fail(err, SQLITE_ERROR, "not initialized; call ledger_init() or ledger_track()");
     int rc = sqlite3_step(st);
     *leaves = sqlite3_column_type(st, 0) == SQLITE_NULL ? 0 : sqlite3_column_int64(st, 0) + 1;
@@ -195,8 +195,8 @@ int ledger_config(ledger *L, char **err) {
         return SQLITE_OK;
     sqlite3_stmt *st;
     if (sqlite3_prepare_v2(L->db,
-                           "SELECT (SELECT value FROM _ledger_meta WHERE key = 'erasable'), "
-                           "(SELECT value FROM _ledger_meta WHERE key = 'row_index')",
+                           "SELECT (SELECT value FROM main._ledger_meta WHERE key = 'erasable'), "
+                           "(SELECT value FROM main._ledger_meta WHERE key = 'row_index')",
                            -1, &st, NULL) != SQLITE_OK)
         return fail(err, SQLITE_ERROR, "not initialized; call ledger_init() or ledger_track()");
     int rc = sqlite3_step(st);
@@ -233,8 +233,9 @@ int ledger_write(ledger *L, const char *sql, int nargs, const sqlite3_int64 *int
 
 static int table_exists(sqlite3 *db, const char *name) {
     sqlite3_stmt *st;
-    if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1", -1,
-                           &st, NULL) != SQLITE_OK)
+    if (sqlite3_prepare_v2(db,
+                           "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?1",
+                           -1, &st, NULL) != SQLITE_OK)
         return 0;
     sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
     int found = sqlite3_step(st) == SQLITE_ROW;
@@ -288,11 +289,11 @@ static char *guard_sql(const char *t, int append_only) {
     const char *cond = append_only ? "" : "WHEN NOT _ledger_writing() ";
     const char *why = append_only ? "is append-only" : "is written only by sqlite-ledger";
     return sqlite3_mprintf(
-        "CREATE TRIGGER %s_guard_insert BEFORE INSERT ON %s WHEN NOT _ledger_writing() BEGIN "
+        "CREATE TRIGGER main.%s_guard_insert BEFORE INSERT ON %s WHEN NOT _ledger_writing() BEGIN "
         "SELECT RAISE(ABORT, 'ledger: %s is written only by sqlite-ledger'); END;"
-        "CREATE TRIGGER %s_guard_update BEFORE UPDATE ON %s %sBEGIN "
+        "CREATE TRIGGER main.%s_guard_update BEFORE UPDATE ON %s %sBEGIN "
         "SELECT RAISE(ABORT, 'ledger: %s %s'); END;"
-        "CREATE TRIGGER %s_guard_delete BEFORE DELETE ON %s %sBEGIN "
+        "CREATE TRIGGER main.%s_guard_delete BEFORE DELETE ON %s %sBEGIN "
         "SELECT RAISE(ABORT, 'ledger: %s %s'); END;",
         t, t, t, t, t, cond, t, why, t, t, cond, t, why);
 }
@@ -317,13 +318,19 @@ static int create_tables(ledger *L, int erasable, int row_index, char **err) {
          "(type TEXT, name TEXT, tbl_name TEXT, rootpage INTEGER, sql TEXT, "
          "PRIMARY KEY (type, name)) WITHOUT ROWID",
          0},
+        /* The columns each version of a table's triggers logs, from entry seq on (key: column
+         * indexes in PRIMARY KEY order). Both are CBOR arrays. */
+        {"_ledger_columns",
+         "(tbl INTEGER NOT NULL, seq INTEGER NOT NULL, cols BLOB NOT NULL, keys BLOB NOT NULL, "
+         "PRIMARY KEY (tbl, seq)) WITHOUT ROWID",
+         1},
     };
     int rc = SQLITE_OK;
     for (size_t k = 0; rc == SQLITE_OK && k < sizeof T / sizeof *T; k++) {
         if ((k == 4 && !erasable) || (k == 5 && !row_index))
             continue;
         char *guards = guard_sql(T[k].name, T[k].append_only);
-        char *sql = sqlite3_mprintf("CREATE TABLE %s%s;%s", T[k].name, T[k].cols, guards);
+        char *sql = sqlite3_mprintf("CREATE TABLE main.%s%s;%s", T[k].name, T[k].cols, guards);
         rc = sql && guards ? sqlite3_exec(L->db, sql, NULL, NULL, err) : SQLITE_NOMEM;
         sqlite3_free(sql);
         sqlite3_free(guards);
@@ -335,11 +342,11 @@ static int create_tables(ledger *L, int erasable, int row_index, char **err) {
 
 static int write_meta(ledger *L, int erasable, int row_index) {
     sqlite3_stmt *st;
-    int rc = sqlite3_prepare_v2(
-        L->db,
-        "INSERT INTO _ledger_meta(key, value) VALUES ('format_version', ?1), ('erasable', ?2), "
-        "('row_index', ?3)",
-        -1, &st, NULL);
+    int rc = sqlite3_prepare_v2(L->db,
+                                "INSERT INTO main._ledger_meta(key, value) VALUES "
+                                "('format_version', ?1), ('erasable', ?2), "
+                                "('row_index', ?3)",
+                                -1, &st, NULL);
     if (rc != SQLITE_OK)
         return rc;
     sqlite3_bind_int(st, 1, LEDGER_FORMAT_VERSION);
