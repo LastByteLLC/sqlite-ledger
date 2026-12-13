@@ -1,0 +1,7 @@
+case_date,procedure_time,hospital,surgeon,cpt_code,procedure,assist,status
+2026-11-12,07:45,Northlake Medical Center,Dr. R. Okafor,44140,Partial colectomy,no,verified
+2026-11-14,13:10,Northlake Medical Center,Dr. R. Okafor,60240,Total thyroidectomy,yes,verified
+2026-11-19,09:30,Riverside General,Dr. R. Okafor,49650,Laparoscopic inguinal hernia repair,no,submitted
+2026-11-21,11:05,Riverside General,Dr. R. Okafor,47562,Laparoscopic cholecystectomy,yes,verified
+2026-11-25,08:20,Northlake Medical Center,Dr. R. Okafor,19301,Partial mastectomy,no,submitted
+2026-12-02,14:40,Riverside General,Dr. R. Okafor,43644,Laparoscopic gastric bypass,yes,verified

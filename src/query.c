@@ -272,6 +272,20 @@ static char *table_name(qcur *c, sqlite3_int64 tbl) {
 }
 
 /* For ledger_history: does row change r touch the wanted key (before or after)? */
+/* Integer i and text t hold the same number: t is i's decimal form (ISSUES Q3). */
+static int int_text(const codec_value *i, const codec_value *t) {
+    char buf[24];
+    if (i->type != CV_INT || t->type != CV_TEXT)
+        return 0;
+    sqlite3_snprintf(sizeof buf, buf, "%lld", (sqlite3_int64)i->i);
+    return t->n == strlen(buf) && memcmp(t->p, buf, t->n) == 0;
+}
+
+/* A stored key value matches the wanted one as given, or cast between integer and text. */
+static int key_eq(const codec_value *a, const codec_value *w) {
+    return codec_same(a, w) || int_text(a, w) || int_text(w, a);
+}
+
 static int matches(const qcur *c, const ledger_row *r, const int *idx, int nidx) {
     int in = 0;
     for (int k = 0; k < c->ntbls; k++)
@@ -285,7 +299,7 @@ static int matches(const qcur *c, const ledger_row *r, const int *idx, int nidx)
         for (int j = 0; r->op == LEDGER_UPDATE && j < nidx && c->nkey == r->nkey; j++)
             if (idx[j] == c->kit[k + 1].v.i && r->b)
                 v = &r->b[j];
-        now = now && codec_same(v, &c->wantv[k]);
+        now = now && key_eq(v, &c->wantv[k]);
     }
     return old || now;
 }
@@ -533,8 +547,13 @@ static int q_filter(sqlite3_vtab_cursor *cur, int idxNum, const char *idxStr, in
         rc = history_args(c, argv[0], argv[1]);
         size_t kn = rc == SQLITE_OK ? codec_key(c->wantv, (size_t)c->nwant, NULL, 0) : 0;
         uint8_t *kb = kn ? sqlite3_malloc64(kn) : NULL;
-        c->indexed = L->row_index;
-        if (rc == SQLITE_OK && L->row_index) {
+        /* The row index holds keys as stored: a key that might be stored as the other type
+         * (an integer, or text) is found by reading the log. ponytail: look up both forms. */
+        int either = 0;
+        for (int k = 0; rc == SQLITE_OK && k < c->nwant; k++)
+            either = either || c->wantv[k].type == CV_INT || c->wantv[k].type == CV_TEXT;
+        c->indexed = L->row_index && !either;
+        if (rc == SQLITE_OK && c->indexed) {
             rc =
                 kb ? prep(
                          c,

@@ -89,22 +89,47 @@ int schema_sync(ledger *L, const char *stmt, int log, char **err) {
     sqlite3_finalize(st);
     rc = rc == SQLITE_DONE ? SQLITE_OK : rc;
 
-    /* Tracked tables follow renames; a dropped one is no longer tracked. */
+    /* Tables tracked now or before follow renames, and claim each new name; a dropped one is
+     * marked dropped. A name another table has claimed can't be taken. */
     for (size_t i = 0; rc == SQLITE_OK && i < n; i++) {
         const codec_schema_item *it = &items[i];
         if (strcmp(it->type, "table") != 0)
             continue;
         char *sql = NULL;
-        if (it->old_name)
+        if (it->old_name) {
+            sqlite3_stmt *q;
+            char *taken = sqlite3_mprintf(
+                "SELECT 1 FROM main._ledger_names n, main._ledger_tables t WHERE n.name = %Q "
+                "AND t.active >= 0 AND t.name = %Q AND n.tbl <> t.tbl",
+                it->name, it->old_name);
+            rc = taken ? sqlite3_prepare_v2(L->db, taken, -1, &q, NULL) : SQLITE_NOMEM;
+            sqlite3_free(taken);
+            if (rc != SQLITE_OK)
+                break;
+            int clash = sqlite3_step(q) == SQLITE_ROW;
+            sqlite3_finalize(q);
+            if (clash) {
+                *err = sqlite3_mprintf("ledger: %s was the name of another tracked table; a name "
+                                       "stays with its table",
+                                       it->name);
+                rc = SQLITE_CONSTRAINT;
+                break;
+            }
             sql = sqlite3_mprintf(
-                "UPDATE main._ledger_tables SET name = %Q WHERE active AND name = %Q", it->name,
-                it->old_name);
-        else if (!it->new_sql)
+                "UPDATE main._ledger_tables SET name = %Q WHERE active >= 0 AND name = %Q;"
+                "INSERT OR IGNORE INTO main._ledger_names(name, tbl) SELECT name, tbl "
+                "FROM main._ledger_tables WHERE active >= 0 AND name = %Q",
+                it->name, it->old_name, it->name);
+        } else if (!it->new_sql) {
             sql = sqlite3_mprintf(
-                "UPDATE main._ledger_tables SET active = 0 WHERE active AND name = %Q", it->name);
-        else
+                "UPDATE main._ledger_tables SET active = -1 WHERE active >= 0 AND name = %Q",
+                it->name);
+        } else {
             continue;
-        rc = sql ? ledger_write(L, sql, 0, NULL, NULL, NULL) : SQLITE_NOMEM;
+        }
+        L->writing++;
+        rc = sql ? sqlite3_exec(L->db, sql, NULL, NULL, NULL) : SQLITE_NOMEM;
+        L->writing--;
         sqlite3_free(sql);
     }
     if (rc == SQLITE_OK && log && n) {
@@ -224,6 +249,12 @@ static int authorize(void *p, int code, const char *x, const char *y, const char
         if (!is_ddl(code))
             return SQLITE_OK;
         L->saw_ddl = 1;
+        if (code == SQLITE_DROP_TABLE && x && db && !strcmp(db, "main")) {
+            char *d = sqlite3_mprintf("%z%s\n", L->dropped, x);
+            L->dropped = d;
+            if (!d)
+                return SQLITE_DENY;
+        }
         return SQLITE_OK;
     }
     if (L->ddl || !L->inited || !is_ddl(code))
@@ -246,6 +277,29 @@ static int ledger_tables_count(sqlite3 *db) {
         sqlite3_finalize(st);
     }
     return n;
+}
+
+/* A table tracked now or before, dropped and made again by one ledger_exec, would look
+ * unchanged to schema_sync: refuse that. */
+static int remade(ledger *L, char **err) {
+    sqlite3_stmt *st;
+    int rc = sqlite3_prepare_v2(
+        L->db,
+        "SELECT 1 FROM main.sqlite_schema s, main._ledger_tables t WHERE s.type = 'table' AND "
+        "s.name = ?1 COLLATE NOCASE AND t.name = ?1 COLLATE NOCASE AND t.active >= 0",
+        -1, &st, NULL);
+    for (char *p = L->dropped, *nl; rc == SQLITE_OK && p && (nl = strchr(p, '\n')); p = nl + 1) {
+        sqlite3_bind_text(st, 1, p, (int)(nl - p), SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            *err = sqlite3_mprintf("ledger: %.*s is dropped and made again in one ledger_exec; "
+                                   "drop it in a call of its own",
+                                   (int)(nl - p), p);
+            rc = SQLITE_CONSTRAINT;
+        }
+        sqlite3_reset(st);
+    }
+    sqlite3_finalize(st);
+    return rc;
 }
 
 /* Runs the caller's statements: schema changes, and statements that only read. */
@@ -311,6 +365,8 @@ static void fn_exec(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
             rc = track_triggers(L, 0, &err);
         if (rc == SQLITE_OK)
             rc = run_user_sql(L, sql, &err);
+        if (rc == SQLITE_OK)
+            rc = remade(L, &err);
         if (rc == SQLITE_OK && ledger_tables_count(L->db) != owned)
             rc = failf(&err, SQLITE_ERROR, "names starting with _ledger are reserved");
         if (rc == SQLITE_OK)
@@ -327,6 +383,8 @@ static void fn_exec(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
             sqlite3_exec(L->db, "ROLLBACK TO ledger_exec; RELEASE ledger_exec", NULL, NULL, NULL);
     }
     L->ddl = 0;
+    sqlite3_free(L->dropped);
+    L->dropped = NULL;
     if (rc != SQLITE_OK)
         ledger_result_error(ctx, rc, err);
     else

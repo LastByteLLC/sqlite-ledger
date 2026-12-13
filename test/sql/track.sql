@@ -101,9 +101,9 @@ INSERT INTO t VALUES (30, 'not logged');
 SELECT ledger_size() = (SELECT n FROM mark);
 -- error: t is not tracked
 SELECT ledger_untrack('t');
--- Tracking again gets a new id and logs the current rows.
+-- Tracking the same table again keeps its id and logs the current rows.
 SELECT ledger_track('t') = 1;
-SELECT tbl = 6 FROM _ledger_tables WHERE name = 't' AND active;
+SELECT tbl = 1 FROM _ledger_tables WHERE name = 't' AND active = 1;
 
 -- Only triggers should call _ledger_append.
 -- error: not authorized to use function
@@ -121,3 +121,31 @@ PRAGMA trusted_schema = OFF;
 -- error: unsafe use of _ledger_append()
 INSERT INTO t VALUES (40, 'refused');
 PRAGMA trusted_schema = ON;
+
+-- A name stays with its table (ISSUES Q6).
+SELECT ledger_exec('CREATE TABLE na(id INTEGER PRIMARY KEY)') = 1;
+SELECT ledger_track('na') = 1;
+SELECT ledger_exec('ALTER TABLE na RENAME TO nb') = 1;
+SELECT ledger_exec('CREATE TABLE na(id INTEGER PRIMARY KEY)') = 1;
+-- error: na was the name of another tracked table, since dropped or renamed
+SELECT ledger_track('na');
+SELECT ledger_exec('ALTER TABLE na RENAME TO nc') = 1;
+SELECT ledger_exec('CREATE TABLE nd(id INTEGER PRIMARY KEY)') = 1;
+SELECT ledger_track('nd') = 1;
+SELECT ledger_exec('ALTER TABLE nd RENAME TO ne') = 1;
+-- error: nd was the name of another tracked table; a name stays with its table
+SELECT ledger_exec('ALTER TABLE nb RENAME TO nd');
+-- The original table can take its old name back, even untracked.
+SELECT ledger_untrack('nb') = 1;
+SELECT ledger_exec('DROP TABLE nc; ALTER TABLE nb RENAME TO NA') = 1;
+SELECT ledger_track('na') = 1;
+SELECT count(*) = 1 FROM _ledger_tables WHERE name = 'NA' AND active = 1;
+-- A dropped table's name can't be tracked again by a new table.
+-- error: is dropped and made again in one ledger_exec
+SELECT ledger_exec('DROP TABLE na; CREATE TABLE na(id INTEGER PRIMARY KEY)');
+SELECT ledger_exec('DROP TABLE na') = 1;
+SELECT active = -1 FROM _ledger_tables WHERE name = 'NA';
+SELECT ledger_exec('CREATE TABLE na(id INTEGER PRIMARY KEY)') = 1;
+-- error: na was the name of another tracked table
+SELECT ledger_track('na');
+SELECT ledger_check() = '[]';

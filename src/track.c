@@ -485,7 +485,7 @@ int track_stale(ledger *L, int fix, char **err) {
     int rc = sqlite3_prepare_v2(
         L->db,
         "SELECT tbl, name, sql IS (SELECT sql FROM main.sqlite_schema "
-        "WHERE type='table' AND name=lt.name) FROM main._ledger_tables lt WHERE active",
+        "WHERE type='table' AND name=lt.name) FROM main._ledger_tables lt WHERE active = 1",
         -1, &st, NULL);
     while (rc == SQLITE_OK) {
         int step = sqlite3_step(st);
@@ -520,7 +520,7 @@ int track_stale(ledger *L, int fix, char **err) {
 
 int track_triggers(ledger *L, int create, char **err) {
     sqlite3_stmt *st;
-    int rc = sqlite3_prepare_v2(L->db, "SELECT tbl, name FROM main._ledger_tables WHERE active", -1,
+    int rc = sqlite3_prepare_v2(L->db, "SELECT tbl, name FROM main._ledger_tables WHERE active = 1", -1,
                                 &st, NULL);
     while (rc == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
         sqlite3_int64 tbl = sqlite3_column_int64(st, 0);
@@ -555,20 +555,41 @@ static int track(ledger *L, const char *arg, char **err) {
 
     table t;
     rc = describe_tracked(L, arg, &t, err);
-    if (rc == SQLITE_OK &&
-        one_int(L->db, "SELECT tbl FROM main._ledger_tables WHERE name = ?1 AND active", t.name) >=
-            0)
+    /* A name stays with the table that first had it. The same table, tracked again (it is
+     * untracked and still has the name), keeps its tbl. */
+    sqlite3_int64 tbl = -1, state = -2;
+    if (rc == SQLITE_OK) {
+        tbl = one_int(L->db, "SELECT tbl FROM main._ledger_names WHERE name = ?1", t.name);
+        state = one_int(L->db,
+                        "SELECT t.active FROM main._ledger_tables t, main._ledger_names n "
+                        "WHERE n.name = ?1 AND t.tbl = n.tbl AND t.name = ?1 COLLATE NOCASE",
+                        t.name);
+    }
+    if (rc == SQLITE_OK && state == 1)
         rc = failf(err, SQLITE_ERROR, "%s is already tracked", t.name);
+    else if (rc == SQLITE_OK && tbl >= 0 && state != 0)
+        rc = failf(err, SQLITE_ERROR,
+                   "%s was the name of another tracked table, since dropped or renamed; a name "
+                   "stays with its table",
+                   t.name);
     if (rc != SQLITE_OK) {
         table_free(&t);
         return rc;
     }
 
-    sqlite3_int64 tbl =
-        one_int(L->db, "SELECT coalesce(max(tbl), 0) + 1 FROM main._ledger_tables", "");
-    char *reg = sqlite3_mprintf(
-        "INSERT INTO main._ledger_tables(tbl, name, active) VALUES (%lld, %Q, 1)", tbl, t.name);
-    rc = reg ? ledger_write(L, reg, 0, NULL, NULL, NULL) : SQLITE_NOMEM;
+    char *reg;
+    if (tbl >= 0) {
+        reg = sqlite3_mprintf("UPDATE main._ledger_tables SET active = 1 WHERE tbl = %lld", tbl);
+    } else {
+        tbl = one_int(L->db, "SELECT coalesce(max(tbl), 0) + 1 FROM main._ledger_tables", "");
+        reg = sqlite3_mprintf(
+            "INSERT INTO main._ledger_tables(tbl, name, active) VALUES (%lld, %Q, 1);"
+            "INSERT INTO main._ledger_names(name, tbl) VALUES (%Q, %lld)",
+            tbl, t.name, t.name, tbl);
+    }
+    L->writing++;
+    rc = reg ? sqlite3_exec(L->db, reg, NULL, NULL, NULL) : SQLITE_NOMEM;
+    L->writing--;
     sqlite3_free(reg);
     track_arg ta = {tbl, &t};
     if (rc == SQLITE_OK)
@@ -587,7 +608,7 @@ static int track(ledger *L, const char *arg, char **err) {
 
 static int untrack(ledger *L, const char *arg, char **err) {
     sqlite3_int64 tbl = one_int(
-        L->db, "SELECT tbl FROM main._ledger_tables WHERE name = ?1 COLLATE NOCASE AND active",
+        L->db, "SELECT tbl FROM main._ledger_tables WHERE name = ?1 COLLATE NOCASE AND active = 1",
         arg);
     if (tbl < 0)
         return failf(err, SQLITE_ERROR, "%s is not tracked", arg);

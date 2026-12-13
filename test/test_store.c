@@ -242,7 +242,8 @@ int main(int argc, char **argv) {
                                           "_ledger_vault(seq, salt, payload)",
                                           "_ledger_rowidx(tbl, key, seq)",
                                           "_ledger_schema(type, name, tbl_name, rootpage, sql)",
-                                          "_ledger_columns(tbl, seq, cols, keys)"};
+                                          "_ledger_columns(tbl, seq, cols, keys)",
+                                          "_ledger_names(name, tbl)"};
     for (size_t k = 0; k < sizeof shadows / sizeof *shadows; k++) {
         char *sql = sqlite3_mprintf("CREATE TEMP TABLE %s", shadows[k]);
         exec(db, sql);
@@ -256,17 +257,20 @@ int main(int argc, char **argv) {
     exec(db, "INSERT INTO t VALUES (1, 'a'), (2, 'b')");
     exec(db, "UPDATE t SET v = 'B' WHERE id = 2");
     exec(db, "SELECT ledger_exec('ALTER TABLE t ADD COLUMN w')");
+    exec(db, "SELECT ledger_exec('ALTER TABLE t RENAME TO t2')");
+    exec(db, "SELECT ledger_exec('ALTER TABLE t2 RENAME TO t')");
     exec(db, "DELETE FROM t WHERE id = 1");
     CHECK(one(db, "SELECT (SELECT count(*) FROM temp._ledger) + (SELECT count(*) FROM "
                   "temp._ledger_meta) + (SELECT count(*) FROM temp._ledger_tables) + (SELECT "
                   "count(*) FROM temp._ledger_mmr) + (SELECT count(*) FROM temp._ledger_vault) + "
                   "(SELECT count(*) FROM temp._ledger_rowidx) + (SELECT count(*) FROM "
-                  "temp._ledger_schema) + (SELECT count(*) FROM temp._ledger_columns)") == 0);
-    CHECK(one(db, "SELECT group_concat(op) = 'track,insert,insert,update,schema,delete' "
+                  "temp._ledger_schema) + (SELECT count(*) FROM temp._ledger_columns) + (SELECT "
+                  "count(*) FROM temp._ledger_names)") == 0);
+    CHECK(one(db, "SELECT group_concat(op) = 'track,insert,insert,update,schema,schema,schema,delete' "
                   "FROM ledger_changes(0)") == 1);
     CHECK(one(db, "SELECT count(*) FROM ledger_history('t', 1)") == 2);
     CHECK(one(db, "SELECT ledger_check() = '[]'") == 1);
-    CHECK(one(db, "SELECT ledger_rewind(ledger_size() - 2, 'undo')") == 1);
+    CHECK(one(db, "SELECT ledger_rewind(ledger_size() - 3, 'undo')") == 1);
     CHECK(one(db, "SELECT count(*) FROM main.t") == 2);
     CHECK(one(db, "SELECT ledger_check() = '[]' AND length(ledger_peaks()) > 0") == 1);
     CHECK(sqlite3_close(db) == SQLITE_OK);

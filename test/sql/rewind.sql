@@ -53,14 +53,18 @@ SELECT ledger_check() = '[]';
 -- Rewinding to the last entry undoes nothing but is still logged.
 SELECT ledger_rewind(ledger_size() - 1, 'nothing') = 0;
 
--- Into the middle of a transaction.
+-- Not into the middle of a transaction: that state never existed (ISSUES R7).
 BEGIN;
 INSERT INTO t VALUES (7, 'g', 7, NULL);
 CREATE TEMP TABLE mid AS SELECT ledger_size() - 1 AS seq;
 INSERT INTO t VALUES (8, 'h', 8, NULL);
 COMMIT;
-SELECT ledger_rewind((SELECT seq FROM mid), 'half') = 1;
-SELECT (SELECT count(*) FROM t WHERE id = 7) = 1 AND (SELECT count(*) FROM t WHERE id = 8) = 0;
+-- error: entry
+SELECT ledger_rewind((SELECT seq FROM mid), 'half');
+-- error: is inside a transaction
+SELECT ledger_rewind((SELECT seq FROM mid) - 1, 'at its TXN');
+SELECT (SELECT count(*) FROM t WHERE id IN (7, 8)) = 2;
+DELETE FROM t WHERE id = 8;
 
 -- Inside the caller's transaction: rolled back with it.
 CREATE TEMP TABLE size0 AS SELECT ledger_size() AS n;
@@ -77,19 +81,56 @@ SELECT ledger_rewind(-1, 'x');
 -- error: seq must be an integer
 SELECT ledger_rewind('3', 'x');
 
--- Schema and tracking changes can't be rewound across; nothing is written.
+-- Schema changes that leave tracked tables' columns alone don't block (ISSUES R1); the
+-- schema itself isn't rewound.
 CREATE TEMP TABLE pre AS SELECT ledger_size() - 1 AS seq;
 INSERT INTO t VALUES (9, 'i', 9, NULL);
-SELECT ledger_exec('CREATE INDEX t_v ON t(v)') = 1;
+SELECT ledger_exec('CREATE INDEX t_v ON t(v); CREATE TABLE side(x)') = 1;
 INSERT INTO t VALUES (10, 'j', 10, NULL);
+SELECT ledger_rewind((SELECT seq FROM pre), 'past an index') = 2;
+SELECT (SELECT count(*) FROM t WHERE id IN (9, 10)) = 0
+   AND (SELECT count(*) FROM sqlite_schema WHERE name IN ('t_v', 'side')) = 2;
+INSERT INTO t VALUES (9, 'i', 9, NULL);
+
+-- Altering or dropping a tracked table blocks; nothing is written. A rename doesn't.
+SELECT ledger_exec('CREATE TABLE s(id INTEGER PRIMARY KEY, a)') = 1;
+SELECT ledger_track('s') = 1;
+DELETE FROM pre;
+INSERT INTO pre SELECT ledger_size() - 1;
+INSERT INTO s VALUES (1, 'x');
+SELECT ledger_exec('ALTER TABLE s ADD COLUMN b') = 1;
+INSERT INTO s VALUES (2, 'y', 1);
 DELETE FROM size0;
 INSERT INTO size0 SELECT ledger_size();
--- error: can't rewind past entry
+-- error: a schema change that alters or drops s
 SELECT ledger_rewind((SELECT seq FROM pre), 'x');
-SELECT ledger_size() = (SELECT n FROM size0) AND (SELECT count(*) FROM t WHERE id = 10) = 1;
--- After the schema change is fine.
-SELECT ledger_rewind(ledger_size() - 2, 'after ddl') = 1;
-SELECT (SELECT count(*) FROM t WHERE id = 10) = 0 AND (SELECT count(*) FROM t WHERE id = 9) = 1;
+SELECT ledger_size() = (SELECT n FROM size0) AND (SELECT count(*) FROM s) = 2;
+SELECT ledger_rewind(ledger_size() - 3, 'after ddl') = 1;
+DELETE FROM pre;
+INSERT INTO pre SELECT ledger_size() - 1;
+INSERT INTO s VALUES (3, 'z', 2);
+SELECT ledger_exec('ALTER TABLE s RENAME TO s2') = 1;
+INSERT INTO s2 VALUES (4, 'w', 3);
+SELECT ledger_rewind((SELECT seq FROM pre), 'past a rename') = 2;
+SELECT group_concat(id) = '1' FROM s2;
+-- error: can't rewind past entry
+SELECT ledger_rewind((SELECT seq FROM mark), 'x');
+
+-- Other triggers on a table would run on the undo writes: refused (ISSUES R2).
+SELECT ledger_exec('CREATE TABLE audit(x); CREATE TRIGGER s2_log AFTER DELETE ON s2
+                    BEGIN INSERT INTO audit VALUES (old.id); END') = 1;
+DELETE FROM pre;
+INSERT INTO pre SELECT ledger_size() - 1;
+INSERT INTO s2 VALUES (5, 'v', 4);
+-- error: its trigger s2_log would run on the undo writes
+SELECT ledger_rewind((SELECT seq FROM pre), 'x');
+CREATE TEMP TRIGGER s2_tmp AFTER INSERT ON main.s2 BEGIN SELECT 1; END;
+SELECT ledger_exec('DROP TRIGGER s2_log') = 1;
+-- error: its trigger s2_tmp would run
+SELECT ledger_rewind((SELECT seq FROM pre), 'x');
+DROP TRIGGER s2_tmp;
+SELECT ledger_rewind((SELECT seq FROM pre), 'no triggers') = 1;
+SELECT count(*) = 0 FROM audit;
 
 -- A row changed without being logged stops the rewind, and nothing is written.
 DELETE FROM pre;
