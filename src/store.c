@@ -305,6 +305,7 @@ static int create_tables(ledger *L, int erasable, int row_index, char **err) {
     } T[] = {
         {"_ledger_meta", "(key TEXT PRIMARY KEY, value) WITHOUT ROWID", 0},
         {"_ledger", "(seq INTEGER PRIMARY KEY, entry BLOB NOT NULL)", 1},
+        /* active: 1 tracked, 0 untracked, -1 dropped. Names follow renames until a drop. */
         {"_ledger_tables",
          "(tbl INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL, sql TEXT)", 0},
         {"_ledger_mmr", "(idx INTEGER PRIMARY KEY, hash BLOB NOT NULL)", 1},
@@ -323,6 +324,10 @@ static int create_tables(ledger *L, int erasable, int row_index, char **err) {
         {"_ledger_columns",
          "(tbl INTEGER NOT NULL, seq INTEGER NOT NULL, cols BLOB NOT NULL, keys BLOB NOT NULL, "
          "PRIMARY KEY (tbl, seq)) WITHOUT ROWID",
+         1},
+        /* Every name a tracked table has had. A name stays with its table: no other table can
+         * be tracked under it or renamed to it. */
+        {"_ledger_names", "(name TEXT PRIMARY KEY COLLATE NOCASE, tbl INTEGER NOT NULL) WITHOUT ROWID",
          1},
     };
     int rc = SQLITE_OK;

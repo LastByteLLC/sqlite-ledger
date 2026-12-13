@@ -324,6 +324,17 @@ static void logged_schema(chk *c, sqlite3_int64 seq, const char *type, const cha
     sqlite3_free(sql);
 }
 
+/* The table now named name claims it; a name stays with one table. */
+static void claim(chk *c, sqlite3_int64 seq, const char *name) {
+    char *sql = sqlite3_mprintf(
+        "INSERT INTO chk.names SELECT name, tbl FROM chk.tables WHERE active >= 0 AND name = %Q "
+        "ON CONFLICT(name) DO UPDATE SET tbl = tbl WHERE tbl = excluded.tbl",
+        name);
+    if (!sql || sexec(c, sql) != SQLITE_OK || sqlite3_changes(c->s) != 1)
+        problem(c, "entry", seq, "%s takes the name of another tracked table", name);
+    sqlite3_free(sql);
+}
+
 static void schema_entry(chk *c, sqlite3_int64 seq, const codec_item *it, size_t n) {
     int ok = it[0].count == 3 && n > 3 && it[3].kind == CI_ARRAY;
     char *stmt = text_at(it, n, 2, &ok);
@@ -346,12 +357,18 @@ static void schema_entry(chk *c, sqlite3_int64 seq, const codec_item *it, size_t
                 logged_schema(c, seq, type, old_name, NULL);
         }
         if (ok && !strcmp(type, "table")) {
-            if (old_name)
-                sql = sqlite3_mprintf("UPDATE chk.tables SET name = %Q WHERE active AND name = %Q",
-                                      name, old_name);
-            else if (!new_sql)
-                sql = sqlite3_mprintf("UPDATE chk.tables SET active = 0 WHERE active AND name = %Q",
-                                      name);
+            if (old_name) {
+                sql = sqlite3_mprintf(
+                    "UPDATE chk.tables SET name = %Q WHERE active >= 0 AND name = %Q", name,
+                    old_name);
+                if (sql && sexec(c, sql) == SQLITE_OK && sqlite3_changes(c->s))
+                    claim(c, seq, name);
+                sqlite3_free(sql);
+                sql = NULL;
+            } else if (!new_sql) {
+                sql = sqlite3_mprintf(
+                    "UPDATE chk.tables SET active = -1 WHERE active >= 0 AND name = %Q", name);
+            }
         }
         if (sql)
             sexec(c, sql);
@@ -373,24 +390,30 @@ static void track_entry(chk *c, sqlite3_int64 seq, const codec_item *it, size_t 
         problem(c, "entry", seq, "malformed %s entry", type == LEDGER_TRACK ? "TRACK" : "UNTRACK");
         return;
     }
-    char *sql;
+    char *sql, *name = NULL, *create = NULL;
     if (type == LEDGER_TRACK) {
-        char *name = text_at(it, n, 3, &ok), *create = text_at(it, n, 4, &ok);
+        name = text_at(it, n, 3, &ok);
+        create = text_at(it, n, 4, &ok);
+        /* A new tbl, or the same table tracked again under its name. */
         sql = ok && name && create
-                  ? sqlite3_mprintf("INSERT INTO chk.tables VALUES (%lld, %Q, 1, %lld, %Q)", tbl,
-                                    name, seq, create)
+                  ? sqlite3_mprintf("INSERT INTO chk.tables VALUES (%lld, %Q, 1, %lld, %Q) "
+                                    "ON CONFLICT(tbl) DO UPDATE SET active = 1, seq = excluded.seq, "
+                                    "sql = excluded.sql WHERE active = 0 AND name = excluded.name",
+                                    tbl, name, seq, create)
                   : NULL;
-        if (ok && name && create)
+        if (sql)
             logged_schema(c, seq, "table", name, create);
-        sqlite3_free(name);
-        sqlite3_free(create);
     } else {
-        sql = sqlite3_mprintf("UPDATE chk.tables SET active = 0 WHERE tbl = %lld AND active", tbl);
+        sql = sqlite3_mprintf("UPDATE chk.tables SET active = 0 WHERE tbl = %lld AND active = 1", tbl);
     }
     if (!sql || sexec(c, sql) != SQLITE_OK || sqlite3_changes(c->s) != 1)
         problem(c, "entry", seq, "%s of table %lld doesn't follow from the log",
                 type == LEDGER_TRACK ? "TRACK" : "UNTRACK", tbl);
+    else if (type == LEDGER_TRACK)
+        claim(c, seq, name);
     sqlite3_free(sql);
+    sqlite3_free(name);
+    sqlite3_free(create);
 }
 
 static int tracked(chk *c, sqlite3_int64 tbl) {
@@ -399,7 +422,7 @@ static int tracked(chk *c, sqlite3_int64 tbl) {
     if (sqlite3_prepare_v2(c->s, "SELECT active FROM chk.tables WHERE tbl = ?1", -1, &st, NULL) ==
         SQLITE_OK) {
         sqlite3_bind_int64(st, 1, tbl);
-        yes = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0);
+        yes = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 1;
         sqlite3_finalize(st);
     }
     return yes;
@@ -514,6 +537,29 @@ static void pass_registry(chk *c) {
         while (sqlite3_step(st) == SQLITE_ROW)
             problem(c, "schema", -1, "_ledger_tables row %lld doesn't match the log",
                     sqlite3_column_int64(st, 0));
+        sqlite3_finalize(st);
+    }
+    if (sqlite3_prepare_v2(c->L->db, "SELECT name, tbl FROM main._ledger_names", -1, &st, NULL) ==
+            SQLITE_OK &&
+        sqlite3_prepare_v2(c->s, "INSERT INTO chk.claimed VALUES (?1, ?2)", -1, &ins, NULL) ==
+            SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            for (int k = 0; k < 2; k++)
+                sqlite3_bind_value(ins, k + 1, sqlite3_column_value(st, k));
+            sqlite3_step(ins);
+            sqlite3_reset(ins);
+        }
+        sqlite3_finalize(ins);
+    }
+    sqlite3_finalize(st);
+    if (sqlite3_prepare_v2(c->s,
+                           "SELECT name FROM (SELECT * FROM chk.names EXCEPT SELECT * FROM "
+                           "chk.claimed) UNION SELECT name FROM (SELECT * FROM chk.claimed EXCEPT "
+                           "SELECT * FROM chk.names)",
+                           -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW)
+            problem(c, "schema", -1, "_ledger_names row %s doesn't match the log",
+                    sqlite3_column_text(st, 0));
         sqlite3_finalize(st);
     }
     /* Vault rows whose entry isn't a row change (its second byte is the type). */
@@ -980,7 +1026,7 @@ static void pass_tables(chk *c) {
     tracked_table *v = NULL;
     size_t n = 0, cap = 0;
     sqlite3_stmt *st;
-    if (sqlite3_prepare_v2(c->s, "SELECT tbl, seq, name, sql FROM chk.tables WHERE active", -1, &st,
+    if (sqlite3_prepare_v2(c->s, "SELECT tbl, seq, name, sql FROM chk.tables WHERE active = 1", -1, &st,
                            NULL) != SQLITE_OK)
         return;
     while (sqlite3_step(st) == SQLITE_ROW) {
@@ -1053,7 +1099,7 @@ static void pass_schema(chk *c) {
         sqlite3_finalize(st);
     }
     /* A trigger name alone cannot establish that the trigger records row changes. */
-    if (sqlite3_prepare_v2(c->L->db, "SELECT tbl, name FROM main._ledger_tables WHERE active", -1,
+    if (sqlite3_prepare_v2(c->L->db, "SELECT tbl, name FROM main._ledger_tables WHERE active = 1", -1,
                            &st, NULL) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW) {
             const char *name = (const char *)sqlite3_column_text(st, 1);
@@ -1100,6 +1146,8 @@ static void fn_check(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
                       "CREATE TABLE chk.tables(tbl INTEGER PRIMARY KEY, name TEXT, active INT, "
                       "seq INT, sql TEXT);"
                       "CREATE TABLE chk.registry(tbl, name, active);"
+                      "CREATE TABLE chk.names(name TEXT PRIMARY KEY COLLATE NOCASE, tbl INT);"
+                      "CREATE TABLE chk.claimed(name, tbl);"
                       "CREATE TABLE chk.logged_schema(type TEXT, name TEXT, sql TEXT, seq INTEGER, "
                       "PRIMARY KEY(type,name)) WITHOUT ROWID;"
                       "CREATE TABLE chk.want(k BLOB PRIMARY KEY, r BLOB, d TEXT);"
@@ -1231,7 +1279,7 @@ static int describe_tbl(ledger *L, sqlite3_int64 tbl, ledger_table *t, char **er
     sqlite3_stmt *st;
     char *name = NULL;
     memset(t, 0, sizeof *t);
-    if (sqlite3_prepare_v2(L->db, "SELECT name FROM main._ledger_tables WHERE tbl = ?1 AND active",
+    if (sqlite3_prepare_v2(L->db, "SELECT name FROM main._ledger_tables WHERE tbl = ?1 AND active = 1",
                            -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(st, 1, tbl);
         if (sqlite3_step(st) == SQLITE_ROW)
@@ -1240,8 +1288,58 @@ static int describe_tbl(ledger *L, sqlite3_int64 tbl, ledger_table *t, char **er
     }
     int rc = name ? table_describe(L->db, name, t, err)
                   : rfail(err, SQLITE_CORRUPT, "table %lld isn't tracked; run ledger_check()", tbl);
+    /* Other triggers would also write when the changes are undone (ISSUES R2). */
+    char *q = sqlite3_mprintf(
+        "SELECT name FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE "
+        "NOCASE AND name NOT LIKE '\\_ledger\\_%lld\\_%%' ESCAPE '\\' UNION ALL SELECT name FROM "
+        "temp.sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE",
+        tbl);
+    if (rc == SQLITE_OK)
+        rc = q ? sqlite3_prepare_v2(L->db, q, -1, &st, NULL) : SQLITE_NOMEM;
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW)
+            rc = rfail(err, SQLITE_CONSTRAINT,
+                       "can't rewind %s: its trigger %s would run on the undo writes; drop it, "
+                       "rewind, then create it again",
+                       name, sqlite3_column_text(st, 0));
+        sqlite3_finalize(st);
+    }
+    sqlite3_free(q);
     sqlite3_free(name);
     return rc;
+}
+
+/* A SCHEMA entry that changes the columns of, or drops, a table that is or was tracked
+ * blocks a rewind; other schema changes don't (ISSUES R1). Returns that table's name. */
+static char *schema_blocks(ledger *L, const codec_item *it, size_t n) {
+    char *hit = NULL;
+    sqlite3_stmt *st;
+    if (n < 4 || it[3].kind != CI_ARRAY ||
+        sqlite3_prepare_v2(L->db, "SELECT 1 FROM main._ledger_names WHERE name = ?1", -1, &st,
+                           NULL) != SQLITE_OK)
+        return sqlite3_mprintf("?");
+    size_t j = 4;
+    for (size_t k = 0; !hit && k < it[3].count && j < n; k++, j = next(it, n, j)) {
+        int ok = it[j].kind == CI_ARRAY && it[j].count >= 4;
+        char *type = text_at(it, n, j + 1, &ok), *name = text_at(it, n, j + 2, &ok);
+        char *old_sql = text_at(it, n, j + 3, &ok), *new_sql = text_at(it, n, j + 4, &ok);
+        int renamed = it[j].count == 5;
+        if (!ok || !type || !name) {
+            hit = sqlite3_mprintf("?");
+        } else if (!strcmp(type, "table") && old_sql && (!new_sql || !renamed)) {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+            if (sqlite3_step(st) == SQLITE_ROW)
+                hit = sqlite3_mprintf("%s", name);
+            sqlite3_reset(st);
+        }
+        sqlite3_free(type);
+        sqlite3_free(name);
+        sqlite3_free(old_sql);
+        sqlite3_free(new_sql);
+    }
+    sqlite3_finalize(st);
+    return hit;
 }
 
 /* Undoes entries size-1 down to target+1, then appends REWIND. *undone counts row changes. */
@@ -1256,12 +1354,25 @@ static int rewind_log(chk *c, sqlite3_int64 target, const char *reason, sqlite3_
         return rc;
     if (target < 0 || target >= size)
         return rfail(err, SQLITE_RANGE, "seq must be from 0 to %lld", size - 1);
+    /* Only to a state that existed: the end of a transaction (ISSUES R7). */
+    sqlite3_stmt *st;
+    rc = sqlite3_prepare_v2(L->db, "SELECT substr(entry, 1, 2) = x'8208' FROM main._ledger "
+                                   "WHERE seq = ?1", -1, &st, NULL);
+    if (rc != SQLITE_OK)
+        return rc;
+    sqlite3_bind_int64(st, 1, target + 1);
+    int boundary = target == size - 1 || (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0));
+    sqlite3_finalize(st);
+    if (!boundary)
+        return rfail(err, SQLITE_RANGE,
+                     "entry %lld is inside a transaction; rewind to the last entry of one (the "
+                     "entry before a TXN)",
+                     target);
     uint8_t acc[MMR_MAX * MMR_HASH];
     int np = ledger_accumulator(L, size, acc);
     if (np < 0)
         return rfail(err, SQLITE_CORRUPT,
                      "a tree node is missing or malformed; run ledger_check()");
-    sqlite3_stmt *st;
     rc = sqlite3_prepare_v2(L->db, "SELECT entry FROM main._ledger WHERE seq = ?1", -1, &st, NULL);
     ledger_table t;
     memset(&t, 0, sizeof t);
@@ -1303,14 +1414,23 @@ static int rewind_log(chk *c, sqlite3_int64 target, const char *reason, sqlite3_
             ledger_row_free(&r);
             ++*undone;
             break;
-        case LEDGER_SCHEMA:
+        case LEDGER_SCHEMA: {
+            char *name = schema_blocks(L, c->g.it, n);
+            /* ponytail: refused; replaying the DDL backwards is not attempted */
+            if (name)
+                rc = rfail(err, SQLITE_ERROR,
+                           "can't rewind past entry %lld, a schema change that alters or drops "
+                           "%s: rewinding across those isn't supported",
+                           seq, name);
+            sqlite3_free(name);
+            break;
+        }
         case LEDGER_TRACK:
         case LEDGER_UNTRACK:
-            /* ponytail: refused outright; replaying the DDL backwards is not attempted */
             rc = rfail(err, SQLITE_ERROR,
-                       "can't rewind past entry %lld, a %s: rewinding across schema changes and "
-                       "tracking changes isn't supported",
-                       seq, type == LEDGER_SCHEMA ? "schema change" : "tracking change");
+                       "can't rewind past entry %lld, a tracking change: rewinding across those "
+                       "isn't supported",
+                       seq);
             break;
         default:
             rc = rfail(err, SQLITE_CORRUPT, "entry %lld isn't a valid entry; run ledger_check()",

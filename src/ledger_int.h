@@ -38,6 +38,7 @@ typedef struct ledger {
     int inited;  /* this connection has seen the ledger tables (the authorizer's cue) */
     int ddl;     /* LEDGER_DDL_*: whose DDL is running */
     int saw_ddl; /* the authorizer saw DDL while ledger_exec prepared a statement */
+    char *dropped; /* tables the running ledger_exec drops, each followed by '\n' */
     int syncing; /* schema_sync is appending */
 } ledger;
 

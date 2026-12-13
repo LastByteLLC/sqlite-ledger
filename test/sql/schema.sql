@@ -52,7 +52,7 @@ SELECT ledger_size() - (SELECT n FROM mark) = 2; -- TXN + SCHEMA
 
 -- Dropping a tracked table ends its tracking.
 SELECT ledger_exec('DROP VIEW vv; DROP TABLE t2') = 1;
-SELECT active = 0 FROM _ledger_tables WHERE tbl = 1;
+SELECT active = -1 FROM _ledger_tables WHERE tbl = 1;
 SELECT count(*) = 0 FROM sqlite_schema WHERE name LIKE '\_ledger\_1\_%' ESCAPE '\';
 
 -- Only schema changes; failures leave nothing behind.

@@ -46,7 +46,7 @@ SELECT json_extract(ledger_entry_json(entry), '$[4][0][1]') = 0.1
 SELECT group_concat(seq) = '5,6,8' FROM ledger_history('t', 2);
 SELECT group_concat(seq) = '8' FROM ledger_history('t', 3);
 SELECT group_concat(seq) = '3,14' FROM ledger_history('T', 1);
-SELECT count(*) = 0 FROM ledger_history('t', '1'); -- the key's type matters
+SELECT group_concat(seq) = '3,14' FROM ledger_history('t', '1'); -- text finds integer 1
 SELECT txn = 4 FROM ledger_history('t', 2) WHERE seq = 6;
 -- error: nope is not tracked
 SELECT * FROM ledger_history('nope', 1);
@@ -74,5 +74,9 @@ SELECT ledger_track('t') = 1;
 UPDATE t SET label = 'logged' WHERE id = 3;
 SELECT group_concat(op) = 'update,insert,update' FROM ledger_history('t', 3);
 SELECT count(*) = 1 FROM ledger_changes(0) WHERE op = 'untrack' AND tbl = 't';
-SELECT ledger_rewind(ledger_size() - 2, 'r') = 1;
+SELECT ledger_rewind(ledger_size() - 3, 'r') = 1;
 SELECT new ->> '$[3]' = 'r' FROM ledger_changes(0) WHERE op = 'rewind';
+
+-- A key given as text finds an integer key, and the other way (ISSUES Q3).
+SELECT (SELECT count(*) FROM ledger_history('t', '3')) = (SELECT count(*) FROM ledger_history('t', 3));
+SELECT count(*) > 0 FROM ledger_history('t', '3');
