@@ -167,8 +167,12 @@ int ledger_append(ledger *L, const uint8_t *entry, size_t len, sqlite3_int64 *se
                     "another commit or rollback hook was set on this connection; the ledger "
                     "needs both to group entries by transaction");
 
+    /* DDL made without ledger_exec is logged before the entry it precedes. */
+    int rc = schema_check(L, err);
+    if (rc != SQLITE_OK)
+        return rc;
     sqlite3_int64 leaves;
-    int rc = ledger_leaves(L, &leaves, err);
+    rc = ledger_leaves(L, &leaves, err);
     if (rc != SQLITE_OK)
         return rc;
     /* A ROLLBACK TO can remove this transaction's header: then its seq is gone. */
@@ -200,6 +204,7 @@ int ledger_config(ledger *L, char **err) {
         L->erasable = sqlite3_column_int(st, 0);
         L->row_index = sqlite3_column_int(st, 1);
         L->cfg_loaded = 1;
+        L->inited = 1;
     }
     sqlite3_finalize(st);
     return rc == SQLITE_ROW ? SQLITE_OK : fail(err, rc, sqlite3_errmsg(L->db));
@@ -308,6 +313,10 @@ static int create_tables(ledger *L, int erasable, int row_index, char **err) {
          "(tbl INTEGER NOT NULL, key BLOB NOT NULL, seq INTEGER NOT NULL, "
          "PRIMARY KEY (tbl, key, seq)) WITHOUT ROWID",
          1},
+        {"_ledger_schema",
+         "(type TEXT, name TEXT, tbl_name TEXT, rootpage INTEGER, sql TEXT, "
+         "PRIMARY KEY (type, name)) WITHOUT ROWID",
+         0},
     };
     int rc = SQLITE_OK;
     for (size_t k = 0; rc == SQLITE_OK && k < sizeof T / sizeof *T; k++) {
@@ -356,6 +365,8 @@ int ledger_init_db(ledger *L, const char *json, char **err) {
     rc = sqlite3_exec(L->db, "SAVEPOINT ledger_init", NULL, NULL, err);
     if (rc != SQLITE_OK)
         return rc;
+    int ddl = L->ddl;
+    L->ddl = LEDGER_DDL_INTERNAL;
     rc = create_tables(L, erasable, row_index, err);
     if (rc == SQLITE_OK) {
         rc = write_meta(L, erasable, row_index);
@@ -364,6 +375,12 @@ int ledger_init_db(ledger *L, const char *json, char **err) {
     }
     if (rc == SQLITE_OK)
         rc = append_one(L, 0, buf, n, err);
+    /* The schema at INIT isn't logged; TRACK holds each tracked table's CREATE. */
+    if (rc == SQLITE_OK)
+        rc = schema_sync(L, NULL, 0, err);
+    L->ddl = ddl;
+    if (rc == SQLITE_OK)
+        L->inited = 1;
     sqlite3_exec(L->db,
                  rc == SQLITE_OK ? "RELEASE ledger_init"
                                  : "ROLLBACK TO ledger_init; RELEASE ledger_init",

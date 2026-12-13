@@ -22,7 +22,7 @@ SELECT ledger_init() = 1;
 SELECT ledger_size() = 1;
 SELECT hex(entry) = '8300018282686572617361626C65F48269726F775F696E646578F4' FROM _ledger WHERE seq = 0;
 SELECT count(*) = 0 FROM sqlite_schema WHERE name IN ('_ledger_vault', '_ledger_rowidx');
-SELECT group_concat(key || '=' || value, ',') = 'erasable=0,format_version=1,row_index=0' FROM _ledger_meta;
+SELECT group_concat(key || '=' || value, ',') = 'erasable=0,format_version=1,row_index=0' FROM _ledger_meta WHERE key <> 'schema_version';
 -- error: already initialized
 SELECT ledger_init('{"erasable": true}');
 

@@ -159,8 +159,8 @@ int main(int argc, char **argv) {
     CHECK(sqlite3_open(path, &db) == SQLITE_OK);
     sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
     CHECK(sqlite3_load_extension(db, argv[1], "sqlite3_ledger_init", NULL) == SQLITE_OK);
-    exec(db, "SELECT ledger_init('{\"erasable\": true}');"
-             "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
+    exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
+             "SELECT ledger_init('{\"erasable\": true}');"
              "SELECT ledger_track('t');"
              "INSERT INTO t VALUES (1, 'secret')");
     /* Erasable: the entry ends with SHA-256(salt || payload) of its vault row. */
@@ -193,6 +193,19 @@ int main(int argc, char **argv) {
     CHECK(err && strstr(err, "no such function: _ledger_writing"));
     sqlite3_free(err);
     CHECK(one(db, "SELECT count(*) FROM t") == 1); /* reads still work */
+    exec(db, "CREATE TABLE z(x)");                 /* DDL isn't stopped without the extension */
+    CHECK(sqlite3_close(db) == SQLITE_OK);
+
+    /* ...but it is logged before the next logged change: [4, null, [["table", "z", null,
+     * "CREATE TABLE z(x)"]]], then the insert. */
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
+    sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
+    CHECK(sqlite3_load_extension(db, argv[1], "sqlite3_ledger_init", NULL) == SQLITE_OK);
+    exec(db, "UPDATE t SET v = 'x' WHERE id = 1");
+    CHECK(one(db,
+              "SELECT count(*) FROM _ledger WHERE seq = (SELECT max(seq) - 1 FROM _ledger) "
+              "AND entry = x'8304F68184657461626C65617AF671435245415445205441424C45207A287829'") ==
+          1);
     CHECK(sqlite3_close(db) == SQLITE_OK);
     remove(path);
     sqlite3_close(keep);

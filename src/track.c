@@ -348,6 +348,57 @@ static size_t enc_untrack(uint8_t *b, size_t cap, const void *p) {
     return codec_untrack(*(const sqlite3_int64 *)p, b, cap);
 }
 
+static int drop_triggers(ledger *L, sqlite3_int64 tbl, char **err) {
+    char *sql = sqlite3_mprintf("DROP TRIGGER IF EXISTS main.\"_ledger_%lld_insert\";"
+                                "DROP TRIGGER IF EXISTS main.\"_ledger_%lld_update\";"
+                                "DROP TRIGGER IF EXISTS main.\"_ledger_%lld_delete\";",
+                                tbl, tbl, tbl);
+    int rc = sql ? sqlite3_exec(L->db, sql, NULL, NULL, err) : SQLITE_NOMEM;
+    sqlite3_free(sql);
+    return rc;
+}
+
+/* Describes the table and checks it fits in one trigger call. */
+static int describe_tracked(ledger *L, const char *name, table *t, char **err) {
+    int rc = describe(L->db, name, t, err);
+    int limit = sqlite3_limit(L->db, SQLITE_LIMIT_FUNCTION_ARG, -1);
+    /* ponytail: one trigger call per change caps the width; split the call if needed. */
+    if (rc == SQLITE_OK && 3 + 2 * t->nkey + 2 * t->ncols > limit)
+        rc = failf(err, SQLITE_TOOBIG,
+                   "%s has too many columns to track (%d; this SQLite allows up to %d)", t->name,
+                   t->ncols, (limit - 3) / 2 - t->nkey);
+    return rc;
+}
+
+static int make_triggers(ledger *L, const table *t, sqlite3_int64 tbl, char **err) {
+    char *sql = trigger_sql(t, tbl);
+    int rc = sql ? sqlite3_exec(L->db, sql, NULL, NULL, err) : SQLITE_NOMEM;
+    sqlite3_free(sql);
+    return rc;
+}
+
+int track_triggers(ledger *L, int create, char **err) {
+    sqlite3_stmt *st;
+    int rc = sqlite3_prepare_v2(L->db, "SELECT tbl, name FROM _ledger_tables WHERE active", -1, &st,
+                                NULL);
+    while (rc == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+        sqlite3_int64 tbl = sqlite3_column_int64(st, 0);
+        if (!create) {
+            rc = drop_triggers(L, tbl, err);
+            continue;
+        }
+        table t;
+        rc = describe_tracked(L, (const char *)sqlite3_column_text(st, 1), &t, err);
+        if (rc == SQLITE_OK)
+            rc = make_triggers(L, &t, tbl, err);
+        table_free(&t);
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_OK && !*err)
+        failf(err, rc, "%s", sqlite3_errmsg(L->db));
+    return rc;
+}
+
 static int track(ledger *L, const char *arg, char **err) {
     char *e = NULL;
     int rc = ledger_config(L, &e);
@@ -357,15 +408,12 @@ static int track(ledger *L, const char *arg, char **err) {
         if (rc != SQLITE_OK)
             return rc;
     }
+    rc = schema_sync(L, NULL, 1, err); /* first log DDL made without ledger_exec */
+    if (rc != SQLITE_OK)
+        return rc;
 
     table t;
-    rc = describe(L->db, arg, &t, err);
-    int limit = sqlite3_limit(L->db, SQLITE_LIMIT_FUNCTION_ARG, -1);
-    /* ponytail: one trigger call per change caps the width; split the call if needed. */
-    if (rc == SQLITE_OK && 3 + 2 * t.nkey + 2 * t.ncols > limit)
-        rc = failf(err, SQLITE_TOOBIG,
-                   "%s has too many columns to track (%d; this SQLite allows up to %d)", t.name,
-                   t.ncols, (limit - 3) / 2 - t.nkey);
+    rc = describe_tracked(L, arg, &t, err);
     if (rc == SQLITE_OK &&
         one_int(L->db, "SELECT tbl FROM _ledger_tables WHERE name = ?1 AND active", t.name) >= 0)
         rc = failf(err, SQLITE_ERROR, "%s is already tracked", t.name);
@@ -384,11 +432,10 @@ static int track(ledger *L, const char *arg, char **err) {
         rc = append_bytes(L, enc_track, &ta, err);
     if (rc == SQLITE_OK)
         rc = snapshot(L, &t, tbl, err);
-    if (rc == SQLITE_OK) {
-        char *sql = trigger_sql(&t, tbl);
-        rc = sql ? sqlite3_exec(L->db, sql, NULL, NULL, err) : SQLITE_NOMEM;
-        sqlite3_free(sql);
-    }
+    if (rc == SQLITE_OK)
+        rc = make_triggers(L, &t, tbl, err);
+    if (rc == SQLITE_OK)
+        rc = schema_save_version(L);
     if (rc != SQLITE_OK && !*err)
         failf(err, rc, "%s", sqlite3_errmsg(L->db));
     table_free(&t);
@@ -400,18 +447,17 @@ static int untrack(ledger *L, const char *arg, char **err) {
         L->db, "SELECT tbl FROM _ledger_tables WHERE name = ?1 COLLATE NOCASE AND active", arg);
     if (tbl < 0)
         return failf(err, SQLITE_ERROR, "%s is not tracked", arg);
-    char *sql = sqlite3_mprintf("DROP TRIGGER IF EXISTS main.\"_ledger_%lld_insert\";"
-                                "DROP TRIGGER IF EXISTS main.\"_ledger_%lld_update\";"
-                                "DROP TRIGGER IF EXISTS main.\"_ledger_%lld_delete\";",
-                                tbl, tbl, tbl);
-    int rc = sql ? sqlite3_exec(L->db, sql, NULL, NULL, err) : SQLITE_NOMEM;
-    sqlite3_free(sql);
-    sql = sqlite3_mprintf("UPDATE _ledger_tables SET active = 0 WHERE tbl = %lld", tbl);
+    int rc = schema_sync(L, NULL, 1, err);
+    if (rc == SQLITE_OK)
+        rc = drop_triggers(L, tbl, err);
+    char *sql = sqlite3_mprintf("UPDATE _ledger_tables SET active = 0 WHERE tbl = %lld", tbl);
     if (rc == SQLITE_OK)
         rc = sql ? ledger_write(L, sql, 0, NULL, NULL, NULL) : SQLITE_NOMEM;
     sqlite3_free(sql);
     if (rc == SQLITE_OK)
         rc = append_bytes(L, enc_untrack, &tbl, err);
+    if (rc == SQLITE_OK)
+        rc = schema_save_version(L);
     if (rc != SQLITE_OK && !*err)
         failf(err, rc, "%s", sqlite3_errmsg(L->db));
     return rc;
@@ -427,14 +473,26 @@ static void run(sqlite3_context *ctx, sqlite3_value **argv,
         ledger_result_error(ctx, SQLITE_MISUSE, sqlite3_mprintf("ledger: table name is NULL"));
         return;
     }
+    if (L->ddl) {
+        ledger_result_error(ctx, SQLITE_MISUSE,
+                            sqlite3_mprintf("ledger: can't run inside ledger_exec"));
+        return;
+    }
+    L->ddl = LEDGER_DDL_INTERNAL;
+    int inited = L->inited, cfg_loaded = L->cfg_loaded;
     int rc = sqlite3_exec(L->db, "SAVEPOINT ledger_track", NULL, NULL, &err);
     if (rc == SQLITE_OK) {
         rc = fn(L, name, &err);
+        if (rc != SQLITE_OK) { /* a ledger made by this call is rolled back too */
+            L->inited = inited;
+            L->cfg_loaded = cfg_loaded;
+        }
         sqlite3_exec(L->db,
                      rc == SQLITE_OK ? "RELEASE ledger_track"
                                      : "ROLLBACK TO ledger_track; RELEASE ledger_track",
                      NULL, NULL, NULL);
     }
+    L->ddl = 0;
     if (rc != SQLITE_OK)
         ledger_result_error(ctx, rc, err);
     else

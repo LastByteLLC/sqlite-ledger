@@ -82,6 +82,10 @@ static int run_file(const char *ext, const char *path) {
         const char *tail;
         sqlite3_stmt *st = NULL;
         int rc = sqlite3_prepare_v2(db, p, -1, &st, &tail);
+        if (rc != SQLITE_OK) { /* the tail is unreliable then: skip to the end of the line */
+            const char *end = strstr(p, ";\n");
+            tail = end ? end + 2 : p + strlen(p);
+        }
         for (const char *q = p; q < tail; q++)
             line += *q == '\n';
         p = tail;

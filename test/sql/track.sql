@@ -67,14 +67,14 @@ ROLLBACK;
 SELECT ledger_size() = (SELECT n FROM mark);
 
 -- Composite key in PRIMARY KEY order, WITHOUT ROWID, a REAL.
-CREATE TABLE w(a TEXT, b INT, v, PRIMARY KEY (b, a)) WITHOUT ROWID;
+SELECT ledger_exec('CREATE TABLE w(a TEXT, b INT, v, PRIMARY KEY (b, a)) WITHOUT ROWID');
 SELECT ledger_track('w') = 1;
 UPDATE mark SET n = ledger_size();
 INSERT INTO w VALUES ('x', 5, 1.5);
 SELECT e = '8401028205617883617805F93E00' FROM since;
 
 -- Generated columns are not logged.
-CREATE TABLE g(id INTEGER PRIMARY KEY, a, b AS (a * 2));
+SELECT ledger_exec('CREATE TABLE g(id INTEGER PRIMARY KEY, a, b AS (a * 2))');
 SELECT ledger_track('g') = 1;
 UPDATE mark SET n = ledger_size();
 INSERT INTO g(id, a) VALUES (1, 4);
@@ -82,8 +82,8 @@ SELECT e = '8401038101820104' FROM since;
 
 -- Foreign-key cascades fire the child's triggers.
 PRAGMA foreign_keys = ON;
-CREATE TABLE p(id INTEGER PRIMARY KEY);
-CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);
+SELECT ledger_exec('CREATE TABLE p(id INTEGER PRIMARY KEY);
+  CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE)');
 INSERT INTO p VALUES (1);
 INSERT INTO c VALUES (7, 1);
 SELECT ledger_track('p') = 1;

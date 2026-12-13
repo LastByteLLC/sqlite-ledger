@@ -106,6 +106,8 @@ typedef struct {
     const uint8_t *mask; /* UPDATE: big-endian bitmap, leading zeros stripped */
     size_t mask_len;
     const char *name, *sql;
+    const codec_schema_item *items; /* SCHEMA; sql holds the statement */
+    size_t nitems;
 } args;
 
 typedef void (*emit_fn)(QCBOREncodeContext *, const args *);
@@ -253,6 +255,39 @@ size_t codec_track(int64_t tbl, const char *name, const char *create_sql, uint8_
 size_t codec_untrack(int64_t tbl, uint8_t *buf, size_t cap) {
     args a = {.tbl = tbl};
     return encode(emit_track, &a, buf, cap);
+}
+
+static void add_text_or_null(QCBOREncodeContext *e, const char *s) {
+    if (s)
+        add_text(e, (const uint8_t *)s, strlen(s));
+    else
+        QCBOREncode_AddNULL(e);
+}
+
+static void emit_schema(QCBOREncodeContext *e, const args *a) {
+    QCBOREncode_OpenArray(e);
+    QCBOREncode_AddUInt64(e, 4);
+    add_text_or_null(e, a->sql);
+    QCBOREncode_OpenArray(e);
+    for (size_t i = 0; i < a->nitems; i++) {
+        const codec_schema_item *it = &a->items[i];
+        QCBOREncode_OpenArray(e);
+        add_text_or_null(e, it->type);
+        add_text_or_null(e, it->name);
+        add_text_or_null(e, it->old_sql);
+        add_text_or_null(e, it->new_sql);
+        if (it->old_name)
+            add_text_or_null(e, it->old_name);
+        QCBOREncode_CloseArray(e);
+    }
+    QCBOREncode_CloseArray(e);
+    QCBOREncode_CloseArray(e);
+}
+
+size_t codec_schema(const char *stmt, const codec_schema_item *items, size_t n, uint8_t *buf,
+                    size_t cap) {
+    args a = {.sql = stmt, .items = items, .nitems = n};
+    return encode(emit_schema, &a, buf, cap);
 }
 
 /* ---- Canonical check: decode, re-encode, compare ---- */

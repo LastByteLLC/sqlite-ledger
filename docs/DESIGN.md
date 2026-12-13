@@ -108,6 +108,26 @@ Any change to `sqlite_schema` is recorded, not only changes to tracked tables.
    extension, the next time a logged write happens.
 4. **`ledger_check()`** reports any schema drift that has not been logged yet.
 
+As built (`src/schema.c`):
+- `_ledger_schema` mirrors `main.sqlite_schema` as of the last logged change, without the
+  ledger's own objects (`_ledger*`) and SQLite's (`sqlite_*`). The `SCHEMA` diff is computed
+  against it, ordered by name then type. The schema at `INIT` is not logged; `TRACK` holds each
+  tracked table's `CREATE`.
+- A table that disappears while another appears with the same root page is a rename: one item,
+  `[type, new_name, old_sql, new_sql, old_name]`. Tracking follows renames; dropping a tracked
+  table ends its tracking (no `UNTRACK` entry: the `SCHEMA` entry says it).
+- `ledger_exec` drops every tracking trigger before running the DDL and makes them again after,
+  because `ALTER TABLE … DROP COLUMN` fails on a trigger that names the column.
+- It runs statements that change the schema, or only read. It refuses other writes, transaction
+  control, `ATTACH`, DDL on `_ledger*` objects, and renames to `_ledger*` names.
+- The authorizer refuses DDL on `main` only once this connection has seen the ledger tables,
+  with SQLite's own message, `not authorized`. DDL on `temp` and attached databases is allowed.
+- SQLite keeps one authorizer per connection. An application that sets its own replaces this
+  one; fallback detection then logs its DDL instead.
+- Fallback detection logs a change, but can't rebuild the tracking triggers (it runs inside a
+  trigger). A column added elsewhere is missing from row entries until the next `ledger_exec`;
+  `ledger_check()` (step 7) will report it.
+
 ## Entry format (deterministic CBOR)
 
 Every entry is a CBOR array whose first element is the entry type. Integers use the shortest
@@ -127,7 +147,7 @@ INIT     [0, format_version, [[name, value], ...]]      # seq 0 only
 INSERT   [1, tbl, key, P]         P = new_row
 UPDATE   [2, tbl, key, mask, P]   P = [old_vals, new_vals]   # changed columns only
 DELETE   [3, tbl, key, P]         P = old_row
-SCHEMA   [4, stmt / null, [[type, name, old_sql / null, new_sql / null], ...]]
+SCHEMA   [4, stmt / null, [[type, name, old_sql / null, new_sql / null (, old_name)], ...]]
 TRACK    [5, tbl, name, create_sql]
 UNTRACK  [6, tbl]
 REWIND   [7, target_seq, size_before, peaks_before, reason]
@@ -168,6 +188,7 @@ comes from `sqlite3_randomness`, which also works on wasm. The salt and `cbor(P)
 
 ```sql
 _ledger_meta(key TEXT PRIMARY KEY, value)                -- cached config, schema_version, ...
+_ledger_schema(type, name, tbl_name, rootpage, sql)      -- sqlite_schema as last logged
 _ledger(seq INTEGER PRIMARY KEY, entry BLOB NOT NULL)    -- seq = 0-based leaf index
 _ledger_mmr(idx INTEGER PRIMARY KEY, hash BLOB NOT NULL) -- interior nodes only
 _ledger_vault(seq INTEGER PRIMARY KEY, salt BLOB NOT NULL, payload BLOB NOT NULL)  -- erasable only
@@ -240,7 +261,7 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 | 2 | Entry codec `src/codec.c`: all types, commitment form, canonical decode, JSON decoder | 0b | Done except decoding to JSON / SQL values, which comes with its first users (steps 7–9) |
 | 3 | Storage and `ledger_append`: `ledger_init`, tables, guard triggers, vault, `TXN` headers, hooks | 1, 2 | Done (`src/store.c`); test build adds `ledger_test_append` |
 | 4 | Tracking: `ledger_track`/`ledger_untrack`, row index | 3 | Done (`src/track.c`); every case tested |
-| 5 | Schema logging: `ledger_exec`, authorizer, fallback detection | 4 | |
+| 5 | Schema logging: `ledger_exec`, authorizer, fallback detection | 4 | Done (`src/schema.c`, `test/sql/schema.sql`) |
 | 6 | Proofs: `ledger_size`, `ledger_peaks`, `ledger_prove`, `ledger_consistency`, `ledger_verify_*` | 1, 3 | Done (`src/proof.c`) |
 | 7 | `ledger_check()` | 4–6 | One tamper test per check |
 | 8 | `ledger_rewind()` | 5, 7 | Forward → rewind → contents match, log only grew, check passes |

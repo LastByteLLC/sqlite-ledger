@@ -1,6 +1,6 @@
 -- Erasable ledgers: the entry holds a salted hash; the values go to the vault.
-SELECT ledger_init('{"erasable": true}') = 1;
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+SELECT ledger_init('{"erasable": true}') = 1;
 SELECT ledger_track('t') = 1;
 INSERT INTO t VALUES (1, 'a');
 INSERT INTO t VALUES (2, 'a');

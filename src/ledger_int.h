@@ -33,7 +33,13 @@ typedef struct ledger {
     sqlite3_int64 txn_seq; /* and its seq */
     int cfg_loaded;        /* erasable and row_index are read from _ledger_meta */
     int erasable, row_index;
+    int inited;  /* this connection has seen the ledger tables (the authorizer's cue) */
+    int ddl;     /* LEDGER_DDL_*: whose DDL is running */
+    int saw_ddl; /* the authorizer saw DDL while ledger_exec prepared a statement */
+    int syncing; /* schema_sync is appending */
 } ledger;
+
+enum { LEDGER_DDL_USER = 1, LEDGER_DDL_INTERNAL = 2 };
 
 /* Allocates the state and registers ledger_init, ledger_size and ledger_peaks.
  * Returns NULL if out of memory or registration fails. */
@@ -59,6 +65,23 @@ int ledger_write(ledger *L, const char *sql, int nargs, const sqlite3_int64 *int
 
 /* Registers ledger_track, ledger_untrack and _ledger_append. */
 int track_register(sqlite3 *db, ledger *L);
+
+/* Drops (create = 0) or makes (create = 1) the tracking triggers of every tracked table. */
+int track_triggers(ledger *L, int create, char **err);
+
+/* Sets the authorizer and registers ledger_exec. */
+int schema_register(sqlite3 *db, ledger *L);
+
+/* Diffs main's schema against _ledger_schema; appends a SCHEMA entry with stmt (may be
+ * NULL) if log is set and anything changed; updates _ledger_tables for renamed and dropped
+ * tables; then refreshes _ledger_schema and the saved schema_version. */
+int schema_sync(ledger *L, const char *stmt, int log, char **err);
+
+/* Runs schema_sync(L, NULL, 1) if main's schema_version moved since the last sync. */
+int schema_check(ledger *L, char **err);
+
+/* Saves main's current schema_version as synced. */
+int schema_save_version(ledger *L);
 
 /* Number of entries in the ledger. Returns SQLITE_OK, or an error with *err set
  * (for example, the ledger has not been initialized). */

@@ -4,6 +4,7 @@ Checks: >
   cert-*,
   portability-*,
   -bugprone-easily-swappable-parameters,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
   -bugprone-reserved-identifier,
   -cert-dcl37-c,
   -cert-dcl51-cpp

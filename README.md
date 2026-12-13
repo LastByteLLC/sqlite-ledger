@@ -9,9 +9,9 @@ the log takes O(log n) hashes, and so does proving that a newer log only appends
 (O(log n) per old peak).
 
 > **Status: pre-alpha.** Working: `ledger_init`, `ledger_track` / `ledger_untrack` (every
-> INSERT, UPDATE and DELETE on a tracked table is logged), `ledger_size`, `ledger_peaks`, and the
-> proof functions. The Merkle Mountain Range passes the IETF working group's vectors. Not yet:
-> schema-change logging (`ledger_exec`), `ledger_check`, rewind, erase and the query functions.
+> INSERT, UPDATE and DELETE on a tracked table is logged), `ledger_exec` (schema changes),
+> `ledger_size`, `ledger_peaks`, and the proof functions. The Merkle Mountain Range passes the
+> IETF working group's vectors. Not yet: `ledger_check`, rewind, erase and the query functions.
 > The API below is the design target and may change.
 
 ## Quick start
@@ -64,7 +64,8 @@ SELECT ledger_verify_inclusion(entry, 42, 1000, proof, peaks);             -- 1 
 SELECT ledger_consistency(500, 1000);
 SELECT ledger_verify_consistency(500, 1000, proof, old_peaks, new_peaks);
 
--- Schema changes go through the ledger so they are logged too.
+-- Once a ledger exists, schema changes to main go through ledger_exec, which logs them (plain
+-- DDL fails with "not authorized"). DDL made elsewhere is logged at the next logged change.
 SELECT ledger_exec('ALTER TABLE accounts ADD COLUMN note TEXT');
 
 -- Integrity check: one row per problem (tree, table contents, schema). Empty = intact. O(n)
@@ -222,6 +223,7 @@ src/mmr.c, mmr.h     Merkle Mountain Range (no SQLite)
 src/store.c          ledger tables, ledger_init, appending, ledger_size, ledger_peaks
 src/proof.c          ledger_prove, ledger_consistency, ledger_verify_*
 src/track.c          ledger_track, ledger_untrack, and the trigger callback _ledger_append
+src/schema.c         ledger_exec, the DDL authorizer, and detection of unlogged DDL
 src/codec.c, codec.h entry encoder and canonical-CBOR check (no SQLite)
 src/ledger_int.h     interface between the extension's modules
 vendor/sha-2/        vendored SHA-256 (with its LICENSE.md)

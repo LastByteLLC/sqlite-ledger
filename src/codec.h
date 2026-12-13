@@ -54,6 +54,17 @@ size_t codec_key(const codec_value *key, size_t nkey, uint8_t *buf, size_t cap);
 size_t codec_track(int64_t tbl, const char *name, const char *create_sql, uint8_t *buf, size_t cap);
 size_t codec_untrack(int64_t tbl, uint8_t *buf, size_t cap);
 
+/* One changed schema object. old_sql / new_sql are NULL when the object didn't exist
+ * before / after. old_name is set only for a renamed table. */
+typedef struct {
+    const char *type, *name, *old_sql, *new_sql, *old_name;
+} codec_schema_item;
+
+/* SCHEMA [4, stmt / null, [[type, name, old_sql / null, new_sql / null (, old_name)], ...]].
+ * stmt is NULL when the change was detected rather than made through ledger_exec. */
+size_t codec_schema(const char *stmt, const codec_schema_item *items, size_t n, uint8_t *buf,
+                    size_t cap);
+
 /* 1 if e[0..n) is one deterministic CBOR array using only what entries use: arrays,
  * integers, shortest floats, definite strings, valid UTF-8 text, true/false/null,
  * minimal positive bignums, and CODEC_TAG_BYTES_TEXT on byte strings. */

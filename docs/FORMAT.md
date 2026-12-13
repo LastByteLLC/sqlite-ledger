@@ -115,6 +115,19 @@ TRACK    [5, tbl, name, create_sql]     create_sql as in sqlite_schema
 UNTRACK  [6, tbl]
 ```
 
+### SCHEMA
+
+```
+SCHEMA  [4, stmt / null, [[type, name, old_sql / null, new_sql / null (, old_name)], ...]]
+```
+
+- `stmt` is the text given to `ledger_exec`, or null when the change was detected (made
+  without `ledger_exec`).
+- One item per changed object in `main.sqlite_schema`, ordered by `name` then `type` (binary).
+  `old_sql` is null for a new object, `new_sql` for a dropped one. A renamed table has a fifth
+  element, its old name.
+- The ledger's own objects (`_ledger*`) and SQLite's (`sqlite_*`) are left out.
+
 ### INIT (seq 0)
 
 ```
