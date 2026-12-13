@@ -25,7 +25,7 @@ static int failf(char **err, int rc, const char *fmt, ...) {
     return rc;
 }
 
-static void to_value(sqlite3_value *v, codec_value *out) {
+void ledger_value(sqlite3_value *v, codec_value *out) {
     memset(out, 0, sizeof *out);
     switch (sqlite3_value_type(v)) {
     case SQLITE_INTEGER:
@@ -72,6 +72,8 @@ static int log_row(ledger *L, sqlite3_int64 tbl, int op, const codec_value *key,
                    const codec_value *new_key, size_t nkey, const codec_value *old_row,
                    const codec_value *new_row, size_t ncols, char **err) {
     int rc = ledger_config(L, err);
+    if (rc == SQLITE_OK) /* before anything is skipped: stale triggers must not pass */
+        rc = schema_check(L, err);
     if (rc != SQLITE_OK)
         return rc;
     uint8_t salt[16], commit[32], *payload = NULL, *entry = NULL;
@@ -147,7 +149,7 @@ static void fn_append(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
         return;
     }
     for (int k = 3; k < argc; k++)
-        to_value(argv[k], &v[k - 3]);
+        ledger_value(argv[k], &v[k - 3]);
     const codec_value *cols = v + keys;
     char *err = NULL;
     int rc = log_row(L, sqlite3_value_int64(argv[0]), op, v, op == 2 ? v + nkey : NULL,
@@ -163,14 +165,9 @@ static void fn_append(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
 
 /* ---- Table description ---- */
 
-typedef struct {
-    char *name, *sql; /* as in sqlite_schema */
-    int ncols, nkey;
-    char **cols; /* stored columns in order (generated columns excluded) */
-    int *key;    /* key[k] = index in cols of the k-th primary-key column */
-} table;
+typedef ledger_table table;
 
-static void table_free(table *t) {
+void table_free(table *t) {
     for (int i = 0; t->cols && i < t->ncols; i++)
         sqlite3_free(t->cols[i]);
     sqlite3_free((void *)t->cols);
@@ -179,7 +176,7 @@ static void table_free(table *t) {
     sqlite3_free(t->sql);
 }
 
-static int describe(sqlite3 *db, const char *arg, table *t, char **err) {
+int table_describe(sqlite3 *db, const char *arg, table *t, char **err) {
     memset(t, 0, sizeof *t);
     sqlite3_stmt *st;
     int rc = sqlite3_prepare_v2(db,
@@ -300,7 +297,7 @@ static int snapshot(ledger *L, const table *t, sqlite3_int64 tbl, char **err) {
             break;
         }
         for (int i = 0; i < t->nkey + t->ncols; i++)
-            to_value(sqlite3_column_value(st, i + 1), &v[i]);
+            ledger_value(sqlite3_column_value(st, i + 1), &v[i]);
         rc = log_row(L, tbl, 1, v, NULL, (size_t)t->nkey, NULL, v + t->nkey, (size_t)t->ncols, err);
     }
     sqlite3_free(v);
@@ -360,7 +357,7 @@ static int drop_triggers(ledger *L, sqlite3_int64 tbl, char **err) {
 
 /* Describes the table and checks it fits in one trigger call. */
 static int describe_tracked(ledger *L, const char *name, table *t, char **err) {
-    int rc = describe(L->db, name, t, err);
+    int rc = table_describe(L->db, name, t, err);
     int limit = sqlite3_limit(L->db, SQLITE_LIMIT_FUNCTION_ARG, -1);
     /* ponytail: one trigger call per change caps the width; split the call if needed. */
     if (rc == SQLITE_OK && 3 + 2 * t->nkey + 2 * t->ncols > limit)
@@ -370,10 +367,50 @@ static int describe_tracked(ledger *L, const char *name, table *t, char **err) {
     return rc;
 }
 
+/* (Re)makes the table's triggers, and records the table SQL they were made for. */
 static int make_triggers(ledger *L, const table *t, sqlite3_int64 tbl, char **err) {
-    char *sql = trigger_sql(t, tbl);
-    int rc = sql ? sqlite3_exec(L->db, sql, NULL, NULL, err) : SQLITE_NOMEM;
+    int rc = drop_triggers(L, tbl, err);
+    char *sql = rc == SQLITE_OK ? trigger_sql(t, tbl) : NULL;
+    if (rc == SQLITE_OK)
+        rc = sql ? sqlite3_exec(L->db, sql, NULL, NULL, err) : SQLITE_NOMEM;
     sqlite3_free(sql);
+    sql = sqlite3_mprintf("UPDATE _ledger_tables SET sql = (SELECT sql FROM main.sqlite_schema "
+                          "WHERE type = 'table' AND name = %Q) WHERE tbl = %lld",
+                          t->name, tbl);
+    if (rc == SQLITE_OK)
+        rc = sql ? ledger_write(L, sql, 0, NULL, NULL, NULL) : SQLITE_NOMEM;
+    sqlite3_free(sql);
+    return rc;
+}
+
+int track_stale(ledger *L, int fix, char **err) {
+    sqlite3_stmt *st;
+    int rc = sqlite3_prepare_v2(
+        L->db,
+        "SELECT tbl, name FROM _ledger_tables lt WHERE active AND (sql IS NOT "
+        "(SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = lt.name) "
+        "OR (SELECT count(*) FROM main.sqlite_schema WHERE type = 'trigger' AND name IN "
+        "('_ledger_' || tbl || '_insert', '_ledger_' || tbl || '_update', "
+        "'_ledger_' || tbl || '_delete')) <> 3)",
+        -1, &st, NULL);
+    while (rc == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+        const char *name = (const char *)sqlite3_column_text(st, 1);
+        if (!fix) {
+            rc = failf(err, SQLITE_ERROR,
+                       "%s was changed without ledger_exec(), so changes to it can't be logged; "
+                       "run SELECT ledger_exec('') to resume",
+                       name);
+            break;
+        }
+        table t;
+        rc = describe_tracked(L, name, &t, err);
+        if (rc == SQLITE_OK)
+            rc = make_triggers(L, &t, sqlite3_column_int64(st, 0), err);
+        table_free(&t);
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_OK && !*err)
+        failf(err, rc, "%s", sqlite3_errmsg(L->db));
     return rc;
 }
 

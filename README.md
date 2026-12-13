@@ -10,8 +10,8 @@ the log takes O(log n) hashes, and so does proving that a newer log only appends
 
 > **Status: pre-alpha.** Working: `ledger_init`, `ledger_track` / `ledger_untrack` (every
 > INSERT, UPDATE and DELETE on a tracked table is logged), `ledger_exec` (schema changes),
-> `ledger_size`, `ledger_peaks`, and the proof functions. The Merkle Mountain Range passes the
-> IETF working group's vectors. Not yet: `ledger_check`, rewind, erase and the query functions.
+> `ledger_check`, `ledger_size`, `ledger_peaks`, and the proof functions. The Merkle Mountain
+> Range passes the IETF working group's vectors. Not yet: rewind, erase and the query functions.
 > The API below is the design target and may change.
 
 ## Quick start
@@ -65,11 +65,13 @@ SELECT ledger_consistency(500, 1000);
 SELECT ledger_verify_consistency(500, 1000, proof, old_peaks, new_peaks);
 
 -- Once a ledger exists, schema changes to main go through ledger_exec, which logs them (plain
--- DDL fails with "not authorized"). DDL made elsewhere is logged at the next logged change.
+-- DDL fails with "not authorized"). DDL made elsewhere is logged at the next logged change; if it
+-- changed a tracked table, writes to it fail until SELECT ledger_exec('') rebuilds its triggers.
 SELECT ledger_exec('ALTER TABLE accounts ADD COLUMN note TEXT');
 
--- Integrity check: one row per problem (tree, table contents, schema). Empty = intact. O(n)
-SELECT * FROM ledger_check();
+-- Integrity check: a JSON array of problems (tree, entries, vault, schema, table contents);
+-- '[]' = intact. O(n). One row per problem:
+SELECT value FROM json_each(ledger_check());
 
 -- Undo everything after entry 1000. The undo is itself logged, plus a REWIND entry.
 SELECT ledger_rewind(1000, 'revert bad import');
@@ -224,6 +226,7 @@ src/store.c          ledger tables, ledger_init, appending, ledger_size, ledger_
 src/proof.c          ledger_prove, ledger_consistency, ledger_verify_*
 src/track.c          ledger_track, ledger_untrack, and the trigger callback _ledger_append
 src/schema.c         ledger_exec, the DDL authorizer, and detection of unlogged DDL
+src/check.c          ledger_check: entries, tree, vault, schema, and a replay of each table
 src/codec.c, codec.h entry encoder and canonical-CBOR check (no SQLite)
 src/ledger_int.h     interface between the extension's modules
 vendor/sha-2/        vendored SHA-256 (with its LICENSE.md)

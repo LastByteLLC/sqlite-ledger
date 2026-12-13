@@ -16,5 +16,6 @@ SELECT count(DISTINCT substr(entry, 8)) = 2 FROM _ledger WHERE seq IN (SELECT se
 SELECT count(*) = 2 FROM _ledger_rowidx WHERE tbl = 1;
 UPDATE t SET id = 3 WHERE id = 2;
 SELECT count(*) = 2 FROM _ledger_rowidx WHERE tbl = 1 AND seq = (SELECT max(seq) FROM _ledger);
+SELECT ledger_check() = '[]';
 -- error: _ledger_vault is written only by sqlite-ledger
 DELETE FROM _ledger_vault;

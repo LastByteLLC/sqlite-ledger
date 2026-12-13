@@ -117,6 +117,10 @@ int schema_sync(ledger *L, const char *stmt, int log, char **err) {
         rc = ledger_write(L, "DELETE FROM _ledger_schema", 0, NULL, NULL, NULL);
     if (rc == SQLITE_OK)
         rc = ledger_write(L, "INSERT INTO _ledger_schema " CURRENT_SCHEMA, 0, NULL, NULL, NULL);
+    /* Triggers made for an older table would log the wrong columns. Remake them, unless
+     * called from a trigger (DDL isn't safe there): then refuse the write. */
+    if (rc == SQLITE_OK)
+        rc = track_stale(L, L->ddl != 0, err);
     if (rc == SQLITE_OK)
         rc = schema_save_version(L);
 

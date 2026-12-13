@@ -65,6 +65,20 @@ typedef struct {
 size_t codec_schema(const char *stmt, const codec_schema_item *items, size_t n, uint8_t *buf,
                     size_t cap);
 
+/* A decoded item, in preorder (an array, then its elements). */
+enum { CI_ARRAY, CI_VALUE, CI_UINT, CI_BIGNUM, CI_BOOL };
+typedef struct {
+    int kind;      /* CI_* */
+    int depth;     /* 0 for the entry itself */
+    size_t count;  /* CI_ARRAY: elements */
+    codec_value v; /* CI_VALUE: an SQLite value; CI_BIGNUM: magnitude bytes in v.p, v.n */
+    uint64_t u;    /* CI_UINT: above INT64_MAX; CI_BOOL: 0 or 1 */
+} codec_item;
+
+/* Decodes a canonical entry into items; strings point into e. Returns the number of items
+ * (writing at most cap), or 0 if e is not canonical. */
+size_t codec_items(const uint8_t *e, size_t n, codec_item *out, size_t cap);
+
 /* 1 if e[0..n) is one deterministic CBOR array using only what entries use: arrays,
  * integers, shortest floats, definite strings, valid UTF-8 text, true/false/null,
  * minimal positive bignums, and CODEC_TAG_BYTES_TEXT on byte strings. */

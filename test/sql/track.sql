@@ -109,6 +109,9 @@ SELECT tbl = 6 FROM _ledger_tables WHERE name = 't' AND active;
 -- error: bad _ledger_append() call
 SELECT _ledger_append(1, 9, 1, 1);
 
+-- The log replays to the tables.
+SELECT ledger_check() = '[]';
+
 -- Every logged entry is canonical, and the tree still proves every entry.
 SELECT count(*) = 0 FROM _ledger
 WHERE NOT ledger_verify_inclusion(entry, seq, ledger_size(), ledger_prove(seq), ledger_peaks());

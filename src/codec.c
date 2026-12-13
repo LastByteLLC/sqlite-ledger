@@ -381,3 +381,64 @@ int codec_canonical(const uint8_t *e, size_t n) {
     free(out);
     return ok;
 }
+
+size_t codec_items(const uint8_t *e, size_t n, codec_item *out, size_t cap) {
+    if (!codec_canonical(e, n))
+        return 0;
+    QCBORDecodeContext d;
+    QCBORItem it;
+    size_t k = 0;
+    QCBORDecode_Init(&d, (UsefulBufC){e, n}, QCBOR_DECODE_MODE_NORMAL);
+    while (QCBORDecode_GetNext(&d, &it) == QCBOR_SUCCESS) {
+        codec_item c = {.kind = CI_VALUE, .depth = it.uNestingLevel};
+        switch (it.uDataType) {
+        case QCBOR_TYPE_ARRAY:
+            c.kind = CI_ARRAY;
+            c.count = it.val.uCount;
+            break;
+        case QCBOR_TYPE_INT64:
+            c.v.type = CV_INT;
+            c.v.i = it.val.int64;
+            break;
+        case QCBOR_TYPE_UINT64:
+            c.kind = CI_UINT;
+            c.u = it.val.uint64;
+            break;
+        case QCBOR_TYPE_DOUBLE:
+            c.v.type = CV_REAL;
+            c.v.d = it.val.dfnum;
+            break;
+        case QCBOR_TYPE_FLOAT:
+            c.v.type = CV_REAL;
+            c.v.d = (double)it.val.fnum;
+            break;
+        case QCBOR_TYPE_TEXT_STRING:
+            c.v.type = CV_TEXT;
+            c.v.p = it.val.string.ptr;
+            c.v.n = it.val.string.len;
+            break;
+        case QCBOR_TYPE_BYTE_STRING: /* tagged: TEXT that isn't UTF-8 */
+            c.v.type =
+                QCBORDecode_GetNthTag(&d, &it, 0) == CODEC_TAG_BYTES_TEXT ? CV_TEXT : CV_BLOB;
+            c.v.p = it.val.string.ptr;
+            c.v.n = it.val.string.len;
+            break;
+        case QCBOR_TYPE_POSBIGNUM:
+            c.kind = CI_BIGNUM;
+            c.v.p = it.val.bigNum.ptr;
+            c.v.n = it.val.bigNum.len;
+            break;
+        case QCBOR_TYPE_TRUE:
+        case QCBOR_TYPE_FALSE:
+            c.kind = CI_BOOL;
+            c.u = it.uDataType == QCBOR_TYPE_TRUE;
+            break;
+        default: /* NULL; codec_canonical allows nothing else */
+            c.v.type = CV_NULL;
+        }
+        if (k < cap)
+            out[k] = c;
+        k++;
+    }
+    return k;
+}

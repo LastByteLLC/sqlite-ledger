@@ -106,7 +106,8 @@ Any change to `sqlite_schema` is recorded, not only changes to tracked tables.
    recorded last time. If they differ, it first appends a `SCHEMA` entry with the diff of
    `sqlite_schema` (statement unknown). This catches DDL made from connections without the
    extension, the next time a logged write happens.
-4. **`ledger_check()`** reports any schema drift that has not been logged yet.
+4. **`ledger_check()`** reports any schema drift that has not been logged yet, and stale or
+   missing tracking triggers.
 
 As built (`src/schema.c`):
 - `_ledger_schema` mirrors `main.sqlite_schema` as of the last logged change, without the
@@ -124,9 +125,18 @@ As built (`src/schema.c`):
   with SQLite's own message, `not authorized`. DDL on `temp` and attached databases is allowed.
 - SQLite keeps one authorizer per connection. An application that sets its own replaces this
   one; fallback detection then logs its DDL instead.
-- Fallback detection logs a change, but can't rebuild the tracking triggers (it runs inside a
-  trigger). A column added elsewhere is missing from row entries until the next `ledger_exec`;
-  `ledger_check()` (step 7) will report it.
+- **Stale triggers.** A connection without the extension can still run `ALTER TABLE … ADD
+  COLUMN` on a tracked table: SQLite doesn't re-check triggers for it. Its own writes to the table
+  fail (`_ledger_append` is missing there), but the triggers no longer name every column. Writes
+  through them would log rows without the new column, and an UPDATE of only that column would
+  not be logged at all. So `_ledger_tables.sql` records the table SQL the triggers were made for.
+  When fallback detection runs (from a trigger, where DDL isn't safe) and finds a tracked table
+  whose SQL changed, or whose triggers are missing, it refuses the write: *"t was changed without
+  ledger_exec(), so changes to it can't be logged; run SELECT ledger_exec('') to resume"*. Every
+  top-level call (`ledger_exec`, `ledger_track`, `ledger_untrack`) logs the change and remakes
+  such triggers. Tested in `test/test_store.c`.
+- Not detectable in the write path: an outside connection dropping a tracking trigger and then
+  writing. Nothing calls the extension, so `ledger_check()` reports it (schema and table checks).
 
 ## Entry format (deterministic CBOR)
 
@@ -222,6 +232,36 @@ A table-valued function that returns one row per problem; an empty result means 
 A per-table running hash was rejected: adding up 256-bit hashes can be forged (Wagner's
 generalized birthday attack), and the secure version (LtHash) needs about 2 KB of state per table.
 
+### As built
+
+`ledger_check()` is a scalar function returning a JSON array of problems, `[]` when intact:
+`{"check": "tree" | "entry" | "config" | "vault" | "schema" | "table", "seq": n | null,
+"detail": "..."}`. Rows: `SELECT value FROM json_each(ledger_check())`. (A scalar, not a
+table-valued function: no virtual table code; `json_each` gives the rows.)
+
+- **Entries:** seq runs from 0 without gaps; every entry is deterministic CBOR of a known type
+  and shape; entry 0 is a valid `INIT` and `_ledger_meta` matches it; entry 1 is a `TXN`; every
+  row change names a table tracked at that point; `TRACK`/`UNTRACK`/`SCHEMA` replayed give
+  `_ledger_tables`.
+- **Tree:** each `_ledger_mmr` node hashes its two children (leaves recomputed from the entries),
+  and there are exactly as many nodes as the entry count needs. Without peaks stored elsewhere
+  this can't catch a rewrite that recomputes every node, nor a changed entry that is still a
+  lone peak; the table replay catches the second for row changes.
+- **Vault:** each row change's vault row hashes to its commitment and decodes; no vault row
+  without a row change.
+- **Schema:** no unlogged changes (`sqlite_schema` vs `_ledger_schema`); tracking triggers present
+  and current.
+- **Tables:** each tracked table is replayed from its `TRACK` entry in a private in-memory
+  database, created from the logged `CREATE` and moved through each logged change to it. Each
+  UPDATE's and DELETE's old values must match the replayed row, each INSERT's key must be new.
+  The result is compared with the real table row by row (as CBOR), naming each differing key.
+- Cost: O(n) entries, one read of each tracked table. The log is read once per tracked table
+  (ponytail: one pass for all tables if this is slow). At most 1000 problems are listed.
+- Replaying a schema change maps columns by position when the count is unchanged (a column
+  rename), else by name. Several renames and adds to one table in a single `ledger_exec` can
+  defeat this; the check then reports those rows, falsely. `CREATE` statements that need
+  functions or collations only the application defines can't be replayed and are reported.
+
 ## Rewind: `ledger_rewind(seq, reason)`
 
 The rewind is a compensating transaction, like `git revert`. History is never deleted.
@@ -263,7 +303,7 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 | 4 | Tracking: `ledger_track`/`ledger_untrack`, row index | 3 | Done (`src/track.c`); every case tested |
 | 5 | Schema logging: `ledger_exec`, authorizer, fallback detection | 4 | Done (`src/schema.c`, `test/sql/schema.sql`) |
 | 6 | Proofs: `ledger_size`, `ledger_peaks`, `ledger_prove`, `ledger_consistency`, `ledger_verify_*` | 1, 3 | Done (`src/proof.c`) |
-| 7 | `ledger_check()` | 4–6 | One tamper test per check |
+| 7 | `ledger_check()` | 4–6 | Done (`src/check.c`); tamper tests in `test/sql/check_tamper.sql`, `check_erasable.sql` |
 | 8 | `ledger_rewind()` | 5, 7 | Forward → rewind → contents match, log only grew, check passes |
 | 9 | `ledger_changes`, `ledger_history` | 4 | Alongside 5–8 |
 | 10 | `ledger_diff`, `ledger_as_of` | 9 | |

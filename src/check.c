@@ -1,0 +1,960 @@
+/*
+ * ledger_check(): the integrity check (DESIGN.md, "Integrity check"). Returns a JSON array of
+ * problems, [] when everything checks out:
+ *   [{"check": "tree" | "entry" | "config" | "vault" | "schema" | "table",
+ *     "seq": <entry or null>, "detail": "..."}, ...]
+ *
+ * It reads the main database inside the caller's statement (one consistent snapshot) and works
+ * in a private in-memory database ("scratch"): its main schema holds the replay of one tracked
+ * table at a time, its "chk" schema the problems and the tracked tables as the log describes
+ * them.
+ */
+#include <stdarg.h>
+#include <string.h>
+
+#include "codec.h"
+#include "ledger_int.h"
+#include "mmr.h"
+#include "sha-256.h"
+SQLITE_EXTENSION_INIT3
+
+#define MAX_PROBLEMS 1000 /* a badly damaged ledger is reported in part */
+
+typedef struct {
+    ledger *L;
+    sqlite3 *s; /* scratch */
+    int problems, replaying, erasable, row_index;
+    codec_item *it, *pit; /* items of the entry and of its vault payload */
+    size_t cap, pcap;
+    sqlite3_stmt *vault;
+} chk;
+
+static void problem(chk *c, const char *check, sqlite3_int64 seq, const char *fmt, ...) {
+    if (c->problems++ >= MAX_PROBLEMS)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    char *d = sqlite3_vmprintf(fmt, ap);
+    va_end(ap);
+    sqlite3_stmt *st;
+    if (sqlite3_prepare_v2(c->s, "INSERT INTO chk.problems VALUES (?1, ?2, ?3)", -1, &st, NULL) ==
+        SQLITE_OK) {
+        sqlite3_bind_text(st, 1, check, -1, SQLITE_STATIC);
+        if (seq >= 0)
+            sqlite3_bind_int64(st, 2, seq);
+        sqlite3_bind_text(st, 3, d ? d : "out of memory", -1, SQLITE_STATIC);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    }
+    sqlite3_free(d);
+}
+
+static int sexec(chk *c, const char *sql) { return sqlite3_exec(c->s, sql, NULL, NULL, NULL); }
+
+/* ---- Items ---- */
+
+static size_t decode(const void *e, int len, codec_item **buf, size_t *cap) {
+    size_t n = len > 0 ? codec_items(e, (size_t)len, *buf, *cap) : 0;
+    if (n > *cap) {
+        codec_item *p = sqlite3_realloc64(*buf, sizeof *p * n);
+        if (!p)
+            return 0;
+        *buf = p;
+        *cap = n;
+        n = codec_items(e, (size_t)len, *buf, *cap);
+    }
+    return n;
+}
+
+/* Index just past item i and its elements. */
+static size_t next(const codec_item *it, size_t n, size_t i) {
+    size_t j = i + 1;
+    while (j < n && it[j].depth > it[i].depth)
+        j++;
+    return j;
+}
+
+/* Element count of the array at i if its elements are all plain values, else -1. */
+static int flat(const codec_item *it, size_t n, size_t i) {
+    if (i >= n || it[i].kind != CI_ARRAY)
+        return -1;
+    for (size_t k = 1; k <= it[i].count; k++)
+        if (i + k >= n || it[i + k].kind != CI_VALUE || it[i + k].depth != it[i].depth + 1)
+            return -1;
+    return (int)it[i].count;
+}
+
+static codec_value *vals(const codec_item *it, size_t i, int m) {
+    codec_value *v = sqlite3_malloc64(sizeof *v * (size_t)(m + 1));
+    for (int k = 0; v && k < m; k++)
+        v[k] = it[i + 1 + (size_t)k].v;
+    return v;
+}
+
+static int int_at(const codec_item *it, size_t n, size_t i, sqlite3_int64 *v) {
+    if (i >= n || it[i].kind != CI_VALUE || it[i].v.type != CV_INT)
+        return 0;
+    *v = it[i].v.i;
+    return 1;
+}
+
+/* Copy of the text at i (NULL for null or anything else); *ok = 0 if neither. */
+static char *text_at(const codec_item *it, size_t n, size_t i, int *ok) {
+    if (i < n && it[i].kind == CI_VALUE && it[i].v.type == CV_NULL)
+        return NULL;
+    if (i >= n || it[i].kind != CI_VALUE || it[i].v.type != CV_TEXT) {
+        *ok = 0;
+        return NULL;
+    }
+    return sqlite3_mprintf("%.*s", (int)it[i].v.n, it[i].v.p);
+}
+
+/* ---- Row-change entries ---- */
+
+typedef struct {
+    int op;
+    sqlite3_int64 tbl;
+    codec_value *key, *a, *b; /* INSERT: b = row; DELETE: a = row; UPDATE: a = old, b = new */
+    int nkey, na, nb;
+    codec_item mask;
+} rowent;
+
+static void rowent_free(rowent *r) {
+    sqlite3_free(r->key);
+    sqlite3_free(r->a);
+    sqlite3_free(r->b);
+    r->key = r->a = r->b = NULL;
+}
+
+static int mask_bit(const codec_item *m, int i) {
+    unsigned bit = (unsigned)i;
+    if (m->kind == CI_VALUE) /* a positive int64 */
+        return bit < 63u && ((uint64_t)m->v.i >> bit) & 1u;
+    if (m->kind == CI_UINT)
+        return bit < 64u && (m->u >> bit) & 1u;
+    size_t byte = bit / 8u;
+    return byte < m->v.n && ((unsigned)m->v.p[m->v.n - 1 - byte] >> (bit % 8u)) & 1u;
+}
+
+static int mask_bits(const codec_item *m) {
+    int bits = m->kind == CI_BIGNUM ? (int)(8 * m->v.n) : 64, set = 0;
+    for (int i = 0; i < bits; i++)
+        set += mask_bit(m, i);
+    return set;
+}
+
+static int payload(int op, const codec_item *it, size_t n, size_t i, rowent *r) {
+    if (op == LEDGER_UPDATE) {
+        if (i >= n || it[i].kind != CI_ARRAY || it[i].count != 2)
+            return 0;
+        size_t j = i + 1, k = next(it, n, j);
+        int na = flat(it, n, j), nb = flat(it, n, k);
+        if (na < 0 || nb != na || next(it, n, k) != n)
+            return 0;
+        r->a = vals(it, j, na);
+        r->b = vals(it, k, nb);
+        r->na = r->nb = na;
+        return r->a && r->b;
+    }
+    int m = flat(it, n, i);
+    if (m < 0 || next(it, n, i) != n)
+        return 0;
+    codec_value *v = vals(it, i, m);
+    if (op == LEDGER_INSERT) {
+        r->b = v;
+        r->nb = m;
+    } else {
+        r->a = v;
+        r->na = m;
+    }
+    return v != NULL;
+}
+
+/* Parses a row-change entry. In an erasable ledger, P comes from the vault, checked against the
+ * entry's hash. Returns 1, or 0 (reported unless replaying). */
+static int parse_row(chk *c, sqlite3_int64 seq, const codec_item *it, size_t n, rowent *r) {
+    static const char *names[] = {"", "INSERT", "UPDATE", "DELETE"};
+    memset(r, 0, sizeof *r);
+    r->op = (int)it[1].v.i;
+    r->nkey = flat(it, n, 3);
+    if (it[0].count != (r->op == LEDGER_UPDATE ? 5u : 4u) || !int_at(it, n, 2, &r->tbl) ||
+        r->nkey < 1)
+        goto bad;
+    r->key = vals(it, 3, r->nkey);
+    size_t i = next(it, n, 3);
+    if (r->op == LEDGER_UPDATE) {
+        if (i >= n || it[i].depth != 1 ||
+            !(it[i].kind == CI_UINT || it[i].kind == CI_BIGNUM ||
+              (it[i].kind == CI_VALUE && it[i].v.type == CV_INT && it[i].v.i > 0)))
+            goto bad;
+        r->mask = it[i];
+        i = next(it, n, i);
+    }
+    if (!c->erasable) {
+        if (!payload(r->op, it, n, i, r))
+            goto bad;
+        return 1;
+    }
+    if (i + 1 != n || it[i].kind != CI_VALUE || it[i].v.type != CV_BLOB || it[i].v.n != 32)
+        goto bad;
+    sqlite3_reset(c->vault);
+    sqlite3_bind_int64(c->vault, 1, seq);
+    if (sqlite3_step(c->vault) != SQLITE_ROW) {
+        /* ponytail: no ERASE yet (step 12); a missing vault row is always a problem */
+        if (!c->replaying)
+            problem(c, "vault", seq, "the vault has no row for this change");
+        rowent_free(r);
+        return 0;
+    }
+    const uint8_t *salt = sqlite3_column_blob(c->vault, 0);
+    const uint8_t *pay = sqlite3_column_blob(c->vault, 1);
+    int sn = sqlite3_column_bytes(c->vault, 0), pn = sqlite3_column_bytes(c->vault, 1);
+    uint8_t h[32];
+    struct Sha_256 sh;
+    sha_256_init(&sh, h);
+    if (salt)
+        sha_256_write(&sh, salt, (size_t)sn);
+    if (pay)
+        sha_256_write(&sh, pay, (size_t)pn);
+    sha_256_close(&sh);
+    int hashed = sn == 16 && memcmp(h, it[i].v.p, 32) == 0;
+    size_t pcount = hashed ? decode(pay, pn, &c->pit, &c->pcap) : 0;
+    if (!hashed) {
+        if (!c->replaying)
+            problem(c, "vault", seq, "the vault row doesn't hash to the entry's commitment");
+    } else if (!pcount || !payload(r->op, c->pit, pcount, 0, r)) {
+        if (!c->replaying)
+            problem(c, "vault", seq, "the vault row isn't a valid %s payload", names[r->op]);
+    } else {
+        return 1;
+    }
+    rowent_free(r);
+    return 0;
+bad:
+    if (!c->replaying)
+        problem(c, "entry", seq, "malformed %s entry", names[r->op]);
+    rowent_free(r);
+    return 0;
+}
+
+/* ---- Pass 1: every entry, the tracked tables, the vault ---- */
+
+static int read_init(chk *c, const codec_item *it, size_t n, const void *e, int len) {
+    uint8_t want[64];
+    if (n != 10 || it[6].kind != CI_BOOL || it[9].kind != CI_BOOL)
+        return 0;
+    size_t wn = ledger_init_entry((int)it[6].u, (int)it[9].u, want, sizeof want);
+    if (wn != (size_t)len || memcmp(want, e, wn) != 0)
+        return 0;
+    c->erasable = (int)it[6].u;
+    c->row_index = (int)it[9].u;
+    return 1;
+}
+
+static void schema_entry(chk *c, sqlite3_int64 seq, const codec_item *it, size_t n) {
+    int ok = it[0].count == 3 && n > 3 && it[3].kind == CI_ARRAY;
+    char *stmt = text_at(it, n, 2, &ok);
+    sqlite3_free(stmt);
+    size_t j = 4;
+    for (size_t k = 0; ok && k < it[3].count; k++, j = next(it, n, j)) {
+        if (j >= n || it[j].kind != CI_ARRAY || it[j].count < 4 || it[j].count > 5) {
+            ok = 0;
+            break;
+        }
+        char *type = text_at(it, n, j + 1, &ok), *name = text_at(it, n, j + 2, &ok);
+        char *old_sql = text_at(it, n, j + 3, &ok), *new_sql = text_at(it, n, j + 4, &ok);
+        char *old_name = it[j].count == 5 ? text_at(it, n, j + 5, &ok) : NULL;
+        char *sql = NULL;
+        if (ok && type && name && !strcmp(type, "table")) {
+            if (old_name)
+                sql = sqlite3_mprintf("UPDATE chk.tables SET name = %Q WHERE active AND name = %Q",
+                                      name, old_name);
+            else if (!new_sql)
+                sql = sqlite3_mprintf("UPDATE chk.tables SET active = 0 WHERE active AND name = %Q",
+                                      name);
+        }
+        if (sql)
+            sexec(c, sql);
+        sqlite3_free(sql);
+        sqlite3_free(type);
+        sqlite3_free(name);
+        sqlite3_free(old_sql);
+        sqlite3_free(new_sql);
+        sqlite3_free(old_name);
+    }
+    if (!ok)
+        problem(c, "entry", seq, "malformed SCHEMA entry");
+}
+
+static void track_entry(chk *c, sqlite3_int64 seq, const codec_item *it, size_t n, int type) {
+    sqlite3_int64 tbl;
+    int ok = it[0].count == (type == LEDGER_TRACK ? 4u : 2u) && int_at(it, n, 2, &tbl);
+    if (!ok) {
+        problem(c, "entry", seq, "malformed %s entry", type == LEDGER_TRACK ? "TRACK" : "UNTRACK");
+        return;
+    }
+    char *sql;
+    if (type == LEDGER_TRACK) {
+        char *name = text_at(it, n, 3, &ok), *create = text_at(it, n, 4, &ok);
+        sql = ok && name && create
+                  ? sqlite3_mprintf("INSERT INTO chk.tables VALUES (%lld, %Q, 1, %lld, %Q)", tbl,
+                                    name, seq, create)
+                  : NULL;
+        sqlite3_free(name);
+        sqlite3_free(create);
+    } else {
+        sql = sqlite3_mprintf("UPDATE chk.tables SET active = 0 WHERE tbl = %lld AND active", tbl);
+    }
+    if (!sql || sexec(c, sql) != SQLITE_OK || sqlite3_changes(c->s) != 1)
+        problem(c, "entry", seq, "%s of table %lld doesn't follow from the log",
+                type == LEDGER_TRACK ? "TRACK" : "UNTRACK", tbl);
+    sqlite3_free(sql);
+}
+
+static int tracked(chk *c, sqlite3_int64 tbl) {
+    sqlite3_stmt *st;
+    int yes = 0;
+    if (sqlite3_prepare_v2(c->s, "SELECT active FROM chk.tables WHERE tbl = ?1", -1, &st, NULL) ==
+        SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, tbl);
+        yes = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+    }
+    return yes;
+}
+
+static sqlite3_int64 pass_log(chk *c) {
+    sqlite3_stmt *st;
+    sqlite3_int64 expect = 0;
+    if (sqlite3_prepare_v2(c->L->db, "SELECT seq, entry FROM _ledger ORDER BY seq", -1, &st,
+                           NULL) != SQLITE_OK)
+        return 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        sqlite3_int64 seq = sqlite3_column_int64(st, 0), type = -1;
+        if (seq != expect)
+            problem(c, "tree", expect, "entries %lld to %lld are missing", expect, seq - 1);
+        expect = seq + 1;
+        const void *e = sqlite3_column_blob(st, 1);
+        int len = sqlite3_column_bytes(st, 1);
+        size_t n = decode(e, len, &c->it, &c->cap);
+        if (!n) {
+            problem(c, "entry", seq, "not deterministic CBOR");
+            continue;
+        }
+        const codec_item *it = c->it;
+        if (it[0].kind != CI_ARRAY || it[0].count < 2 || !int_at(it, n, 1, &type)) {
+            problem(c, "entry", seq, "not an entry");
+            continue;
+        }
+        if (seq == 0) {
+            if (type != LEDGER_INIT || !read_init(c, it, n, e, len))
+                problem(c, "config", 0, "entry 0 is not a valid INIT");
+            else if (c->erasable != c->L->erasable || c->row_index != c->L->row_index)
+                problem(c, "config", 0, "_ledger_meta doesn't match INIT");
+            continue;
+        }
+        if (seq == 1 && type != LEDGER_TXN)
+            problem(c, "entry", 1, "entry 1 is not a TXN");
+        rowent r;
+        switch (type) {
+        case LEDGER_INSERT:
+        case LEDGER_UPDATE:
+        case LEDGER_DELETE:
+            if (parse_row(c, seq, it, n, &r)) {
+                if (!tracked(c, r.tbl))
+                    problem(c, "entry", seq, "a change to table %lld, which isn't tracked", r.tbl);
+                rowent_free(&r);
+            }
+            break;
+        case LEDGER_SCHEMA:
+            schema_entry(c, seq, it, n);
+            break;
+        case LEDGER_TRACK:
+        case LEDGER_UNTRACK:
+            track_entry(c, seq, it, n, (int)type);
+            break;
+        case LEDGER_TXN:
+            if (it[0].count != 2 || n < 3 || it[2].kind != CI_VALUE || it[2].v.type != CV_INT)
+                problem(c, "entry", seq, "malformed TXN entry");
+            break;
+        case LEDGER_REWIND: /* ponytail: checked once rewind (step 8) and erase (12) exist */
+        case LEDGER_ERASE:
+            break;
+        default:
+            problem(c, "entry", seq, "%s",
+                    type == LEDGER_INIT ? "INIT after entry 0" : "unknown entry type");
+        }
+    }
+    sqlite3_finalize(st);
+    return expect;
+}
+
+/* _ledger_tables and the vault, against what pass_log found. */
+static void pass_registry(chk *c) {
+    sqlite3_stmt *st, *ins;
+    if (sqlite3_prepare_v2(c->L->db, "SELECT tbl, name, active FROM _ledger_tables", -1, &st,
+                           NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(c->s, "INSERT INTO chk.registry VALUES (?1, ?2, ?3)", -1, &ins, NULL) ==
+            SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            for (int k = 0; k < 3; k++)
+                sqlite3_bind_value(ins, k + 1, sqlite3_column_value(st, k));
+            sqlite3_step(ins);
+            sqlite3_reset(ins);
+        }
+        sqlite3_finalize(ins);
+    }
+    sqlite3_finalize(st);
+    if (sqlite3_prepare_v2(c->s,
+                           "SELECT tbl FROM (SELECT tbl, name, active FROM chk.tables EXCEPT "
+                           "SELECT * FROM chk.registry) UNION SELECT tbl FROM (SELECT * FROM "
+                           "chk.registry EXCEPT SELECT tbl, name, active FROM chk.tables)",
+                           -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW)
+            problem(c, "schema", -1, "_ledger_tables row %lld doesn't match the log",
+                    sqlite3_column_int64(st, 0));
+        sqlite3_finalize(st);
+    }
+    /* Vault rows whose entry isn't a row change (its second byte is the type). */
+    if (c->erasable &&
+        sqlite3_prepare_v2(c->L->db,
+                           "SELECT v.seq FROM _ledger_vault v LEFT JOIN _ledger l USING (seq) "
+                           "WHERE l.entry IS NULL OR substr(l.entry, 2, 1) NOT IN "
+                           "(x'01', x'02', x'03')",
+                           -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW)
+            problem(c, "vault", sqlite3_column_int64(st, 0), "a vault row for no change");
+        sqlite3_finalize(st);
+    }
+}
+
+/* ---- Pass 2: the tree ---- */
+
+static void pass_tree(chk *c, uint64_t leaves) {
+    uint64_t size = mmr_size(leaves), count = 0;
+    sqlite3_stmt *st;
+    ledger_reader r = {c->L->db, NULL, NULL};
+    if (sqlite3_prepare_v2(c->L->db, "SELECT idx, hash FROM _ledger_mmr ORDER BY idx", -1, &st,
+                           NULL) != SQLITE_OK)
+        return;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        sqlite3_int64 idx = sqlite3_column_int64(st, 0);
+        count++;
+        unsigned h = idx >= 0 ? mmr_index_height((uint64_t)idx) : 0;
+        if (idx < 0 || (uint64_t)idx >= size || h == 0) {
+            problem(c, "tree", -1, "_ledger_mmr has a node %lld that the tree doesn't", idx);
+            continue;
+        }
+        /* Each stored node must hash its children: leaves are recomputed from the entries. */
+        uint8_t left[MMR_HASH], right[MMR_HASH], want[MMR_HASH];
+        uint64_t i = (uint64_t)idx;
+        if (ledger_read_node(&r, i - (UINT64_C(1) << h), left) ||
+            ledger_read_node(&r, i - 1, right)) {
+            problem(c, "tree", -1, "node %lld is missing a child", idx);
+            continue;
+        }
+        mmr_hash_pospair(i + 1, left, right, want);
+        if (sqlite3_column_bytes(st, 1) != MMR_HASH ||
+            memcmp(sqlite3_column_blob(st, 1), want, MMR_HASH) != 0)
+            problem(c, "tree", -1, "node %lld doesn't match its children", idx);
+    }
+    sqlite3_finalize(st);
+    ledger_reader_close(&r);
+    if (count != size - leaves)
+        problem(c, "tree", -1, "_ledger_mmr has %lld nodes; %lld entries need %lld",
+                (sqlite3_int64)count, (sqlite3_int64)leaves, (sqlite3_int64)(size - leaves));
+}
+
+/* ---- Pass 3: replay each tracked table and compare ---- */
+
+static void bind_value(sqlite3_stmt *st, int i, const codec_value *v) {
+    switch (v->type) {
+    case CV_INT:
+        sqlite3_bind_int64(st, i, v->i);
+        break;
+    case CV_REAL:
+        sqlite3_bind_double(st, i, v->d);
+        break;
+    case CV_TEXT:
+        sqlite3_bind_text64(st, i, (const char *)v->p, v->n, SQLITE_TRANSIENT, SQLITE_UTF8);
+        break;
+    case CV_BLOB:
+        sqlite3_bind_blob64(st, i, v->p, v->n, SQLITE_TRANSIENT);
+        break;
+    default:
+        sqlite3_bind_null(st, i);
+    }
+}
+
+/* Appends `"k1" IS ?<first> AND ...` */
+static void where_key(sqlite3_str *s, const ledger_table *t, int first) {
+    for (int k = 0; k < t->nkey; k++)
+        sqlite3_str_appendf(s, "%s\"%w\" IS ?%d", k ? " AND " : " WHERE ", t->cols[t->key[k]],
+                            first + k);
+}
+
+/* Compares the replayed row's columns idx[0..n) with want. Returns 1 if they match, 0 if
+ * not, -1 if there is no such row. */
+static int row_is(chk *c, const ledger_table *t, const rowent *r, const int *idx,
+                  const codec_value *want, int n) {
+    sqlite3_str *s = sqlite3_str_new(NULL);
+    sqlite3_str_appendf(s, "SELECT NULL");
+    for (int k = 0; k < n; k++)
+        sqlite3_str_appendf(s, ", \"%w\"", t->cols[idx[k]]);
+    sqlite3_str_appendf(s, " FROM main.\"%w\"", t->name);
+    where_key(s, t, 1);
+    char *sql = sqlite3_str_finish(s);
+    sqlite3_stmt *st;
+    int res = -1;
+    if (sql && sqlite3_prepare_v2(c->s, sql, -1, &st, NULL) == SQLITE_OK) {
+        for (int k = 0; k < t->nkey; k++)
+            bind_value(st, k + 1, &r->key[k]);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            res = 1;
+            for (int k = 0; k < n; k++) {
+                codec_value v;
+                ledger_value(sqlite3_column_value(st, k + 1), &v);
+                if (!codec_same(&v, &want[k]))
+                    res = 0;
+            }
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_free(sql);
+    return res;
+}
+
+static int run_change(chk *c, const char *sql, const codec_value *a, int na, const codec_value *b,
+                      int nb) {
+    sqlite3_stmt *st;
+    int rc = sql ? sqlite3_prepare_v2(c->s, sql, -1, &st, NULL) : SQLITE_NOMEM;
+    if (rc != SQLITE_OK)
+        return rc;
+    for (int k = 0; k < na; k++)
+        bind_value(st, k + 1, &a[k]);
+    for (int k = 0; k < nb; k++)
+        bind_value(st, na + k + 1, &b[k]);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? SQLITE_OK : rc;
+}
+
+static void apply(chk *c, const ledger_table *t, const rowent *r, sqlite3_int64 seq) {
+    if (r->nkey != t->nkey) {
+        problem(c, "table", seq, "the key has %d values; %s has %d key columns", r->nkey, t->name,
+                t->nkey);
+        return;
+    }
+    int *idx = sqlite3_malloc64(sizeof *idx * (size_t)(t->ncols + 1)), n = 0;
+    sqlite3_str *s = sqlite3_str_new(NULL);
+    if (!idx)
+        goto done;
+    if (r->op == LEDGER_UPDATE) {
+        for (int i = 0; i < t->ncols; i++)
+            if (mask_bit(&r->mask, i))
+                idx[n++] = i;
+        if (n != r->na || mask_bits(&r->mask) != n) {
+            problem(c, "table", seq, "the UPDATE's mask doesn't fit %s", t->name);
+            goto done;
+        }
+    } else {
+        int m = r->op == LEDGER_INSERT ? r->nb : r->na;
+        if (m != t->ncols) {
+            problem(c, "table", seq, "the row has %d values; %s has %d columns", m, t->name,
+                    t->ncols);
+            goto done;
+        }
+        for (; n < t->ncols; n++)
+            idx[n] = n;
+    }
+    if (r->op == LEDGER_INSERT) {
+        for (int k = 0; k < t->nkey; k++)
+            if (!codec_same(&r->key[k], &r->b[t->key[k]]))
+                problem(c, "table", seq, "the INSERT's key doesn't match its row");
+        if (row_is(c, t, r, idx, r->b, 0) >= 0)
+            problem(c, "table", seq, "INSERT of a key %s already has", t->name);
+        sqlite3_str_appendf(s, "INSERT OR REPLACE INTO main.\"%w\"(", t->name);
+        for (int i = 0; i < t->ncols; i++)
+            sqlite3_str_appendf(s, "%s\"%w\"", i ? ", " : "", t->cols[i]);
+        sqlite3_str_appendf(s, ") VALUES (");
+        for (int i = 0; i < t->ncols; i++)
+            sqlite3_str_appendf(s, "%s?%d", i ? ", " : "", i + 1);
+        sqlite3_str_appendf(s, ")");
+        char *sql = sqlite3_str_finish(s);
+        s = NULL;
+        if (run_change(c, sql, r->b, r->nb, NULL, 0) != SQLITE_OK)
+            problem(c, "table", seq, "can't replay the INSERT: %s", sqlite3_errmsg(c->s));
+        sqlite3_free(sql);
+        goto done;
+    }
+    int is = row_is(c, t, r, idx, r->a, n);
+    if (is < 0)
+        problem(c, "table", seq, "%s of a key %s doesn't have",
+                r->op == LEDGER_UPDATE ? "UPDATE" : "DELETE", t->name);
+    else if (!is)
+        problem(c, "table", seq, "the %s's old values don't match the row",
+                r->op == LEDGER_UPDATE ? "UPDATE" : "DELETE");
+    if (r->op == LEDGER_UPDATE) {
+        sqlite3_str_appendf(s, "UPDATE main.\"%w\" SET ", t->name);
+        for (int k = 0; k < n; k++)
+            sqlite3_str_appendf(s, "%s\"%w\" = ?%d", k ? ", " : "", t->cols[idx[k]],
+                                t->nkey + k + 1);
+    } else {
+        sqlite3_str_appendf(s, "DELETE FROM main.\"%w\"", t->name);
+    }
+    where_key(s, t, 1);
+    char *sql = sqlite3_str_finish(s);
+    s = NULL;
+    if (run_change(c, sql, r->key, r->nkey, r->op == LEDGER_UPDATE ? r->b : NULL,
+                   r->op == LEDGER_UPDATE ? n : 0) != SQLITE_OK)
+        problem(c, "table", seq, "can't replay the change: %s", sqlite3_errmsg(c->s));
+    sqlite3_free(sql);
+done:
+    sqlite3_free(sqlite3_str_finish(s));
+    sqlite3_free(idx);
+}
+
+/* Moves the replayed rows to the table's new definition, keeping each column's values:
+ * by position when the column count is unchanged (a RENAME COLUMN), else by name; new
+ * columns get their defaults. ponytail: several renames and adds in one ledger_exec can
+ * fool this; ledger_check then reports those rows. */
+static int migrate(chk *c, ledger_table *t, const char *new_name, const char *new_sql) {
+    char *e = NULL,
+         *sql = sqlite3_mprintf("ALTER TABLE main.\"%w\" RENAME TO \"__ledger_old\"", t->name);
+    int rc = sql ? sexec(c, sql) : SQLITE_NOMEM;
+    sqlite3_free(sql);
+    if (rc == SQLITE_OK)
+        rc = sexec(c, new_sql);
+    ledger_table t2;
+    memset(&t2, 0, sizeof t2);
+    if (rc == SQLITE_OK)
+        rc = table_describe(c->s, new_name, &t2, &e);
+    sqlite3_free(e);
+    if (rc == SQLITE_OK) {
+        sqlite3_str *to = sqlite3_str_new(NULL), *from = sqlite3_str_new(NULL);
+        int any = 0;
+        for (int i = 0; i < t2.ncols; i++) {
+            int j = t2.ncols == t->ncols ? i : -1;
+            for (int k = 0; j < 0 && k < t->ncols; k++)
+                if (!sqlite3_stricmp(t2.cols[i], t->cols[k]))
+                    j = k;
+            if (j < 0)
+                continue;
+            sqlite3_str_appendf(to, "%s\"%w\"", any ? ", " : "", t2.cols[i]);
+            sqlite3_str_appendf(from, "%s\"%w\"", any ? ", " : "", t->cols[j]);
+            any = 1;
+        }
+        char *a = sqlite3_str_finish(to), *b = sqlite3_str_finish(from);
+        sql = any ? sqlite3_mprintf("INSERT INTO main.\"%w\"(%s) SELECT %s FROM __ledger_old",
+                                    t2.name, a, b)
+                  : NULL;
+        if (sql)
+            rc = sexec(c, sql);
+        sqlite3_free(sql);
+        sqlite3_free(a);
+        sqlite3_free(b);
+    }
+    if (rc == SQLITE_OK)
+        rc = sexec(c, "DROP TABLE __ledger_old");
+    table_free(t);
+    *t = t2;
+    return rc;
+}
+
+/* Fills chk.<into> with (key CBOR, row CBOR, key as text) for every row of the table. */
+static int fill(chk *c, sqlite3 *db, const ledger_table *t, const char *into) {
+    sqlite3_str *s = sqlite3_str_new(NULL);
+    sqlite3_str_appendf(s, "SELECT ''");
+    for (int k = 0; k < t->nkey; k++)
+        sqlite3_str_appendf(s, "%s quote(\"%w\")", k ? " || ', ' ||" : " ||", t->cols[t->key[k]]);
+    for (int k = 0; k < t->nkey; k++)
+        sqlite3_str_appendf(s, ", \"%w\"", t->cols[t->key[k]]);
+    for (int i = 0; i < t->ncols; i++)
+        sqlite3_str_appendf(s, ", \"%w\"", t->cols[i]);
+    sqlite3_str_appendf(s, " FROM main.\"%w\"", t->name);
+    char *sql = sqlite3_str_finish(s), *ins = sqlite3_mprintf("INSERT OR REPLACE INTO chk.%s "
+                                                              "VALUES (?1, ?2, ?3)",
+                                                              into);
+    sqlite3_stmt *st = NULL, *put = NULL;
+    codec_value *v = sqlite3_malloc64(sizeof *v * (size_t)(t->nkey + t->ncols));
+    int rc = sql && ins && v ? sqlite3_prepare_v2(db, sql, -1, &st, NULL) : SQLITE_NOMEM;
+    if (rc == SQLITE_OK)
+        rc = sqlite3_prepare_v2(c->s, ins, -1, &put, NULL);
+    while (rc == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+        for (int i = 0; i < t->nkey + t->ncols; i++)
+            ledger_value(sqlite3_column_value(st, i + 1), &v[i]);
+        size_t kn = codec_key(v, (size_t)t->nkey, NULL, 0);
+        size_t rn = codec_payload(LEDGER_INSERT, NULL, v + t->nkey, (size_t)t->ncols, NULL, 0);
+        uint8_t *kb = sqlite3_malloc64(kn + 1), *rb = sqlite3_malloc64(rn + 1);
+        if (!kb || !rb || !kn || !rn) {
+            rc = SQLITE_NOMEM;
+        } else {
+            codec_key(v, (size_t)t->nkey, kb, kn);
+            codec_payload(LEDGER_INSERT, NULL, v + t->nkey, (size_t)t->ncols, rb, rn);
+            sqlite3_bind_blob64(put, 1, kb, kn, SQLITE_STATIC);
+            sqlite3_bind_blob64(put, 2, rb, rn, SQLITE_STATIC);
+            sqlite3_bind_value(put, 3, sqlite3_column_value(st, 0));
+            sqlite3_step(put);
+            sqlite3_reset(put);
+        }
+        sqlite3_free(kb);
+        sqlite3_free(rb);
+    }
+    sqlite3_finalize(st);
+    sqlite3_finalize(put);
+    sqlite3_free(v);
+    sqlite3_free(sql);
+    sqlite3_free(ins);
+    return rc;
+}
+
+static void compare(chk *c, const ledger_table *replay, const char *name) {
+    ledger_table t;
+    char *e = NULL;
+    if (table_describe(c->L->db, name, &t, &e) != SQLITE_OK) {
+        problem(c, "table", -1, "%s", e ? e : "out of memory");
+    } else if (t.ncols != replay->ncols) {
+        problem(c, "schema", -1, "%s has %d columns; the log says %d", name, t.ncols,
+                replay->ncols);
+    } else if (fill(c, c->s, replay, "want") == SQLITE_OK &&
+               fill(c, c->L->db, &t, "have") == SQLITE_OK) {
+        sqlite3_stmt *st;
+        if (sqlite3_prepare_v2(c->s,
+                               "SELECT coalesce((SELECT d FROM chk.want w WHERE w.k = x.k), "
+                               "(SELECT d FROM chk.have h WHERE h.k = x.k)), "
+                               "x.k IN (SELECT k FROM chk.want), x.k IN (SELECT k FROM chk.have) "
+                               "FROM (SELECT k FROM (SELECT k, r FROM chk.want EXCEPT "
+                               "SELECT k, r FROM chk.have) UNION SELECT k FROM (SELECT k, r FROM "
+                               "chk.have EXCEPT SELECT k, r FROM chk.want)) x ORDER BY x.k",
+                               -1, &st, NULL) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                int want = sqlite3_column_int(st, 1), have = sqlite3_column_int(st, 2);
+                problem(c, "table", -1, "%s, key (%s): %s", name, sqlite3_column_text(st, 0),
+                        !have   ? "the row is missing"
+                        : !want ? "the row isn't in the log"
+                                : "the row differs from the log");
+            }
+            sqlite3_finalize(st);
+        }
+    }
+    sexec(c, "DELETE FROM chk.want; DELETE FROM chk.have");
+    sqlite3_free(e);
+    table_free(&t);
+}
+
+/* Replays table tbl from its TRACK entry. Returns at an UNTRACK or a drop. */
+static void replay(chk *c, sqlite3_int64 tbl, const char *name_now, sqlite3_int64 from,
+                   const char *create_sql) {
+    ledger_table t;
+    char *e = NULL;
+    memset(&t, 0, sizeof t);
+    sqlite3_stmt *st = NULL;
+    if (sexec(c, create_sql) != SQLITE_OK) {
+        problem(c, "table", from, "can't replay %s: %s", name_now, sqlite3_errmsg(c->s));
+        return;
+    }
+    char *made = NULL;
+    sqlite3_stmt *q;
+    if (sqlite3_prepare_v2(c->s, "SELECT name FROM main.sqlite_schema WHERE type = 'table'", -1, &q,
+                           NULL) == SQLITE_OK) {
+        if (sqlite3_step(q) == SQLITE_ROW)
+            made = sqlite3_mprintf("%s", sqlite3_column_text(q, 0));
+        sqlite3_finalize(q);
+    }
+    int ok = made && table_describe(c->s, made, &t, &e) == SQLITE_OK;
+    sqlite3_free(made);
+    sqlite3_free(e);
+    if (ok &&
+        sqlite3_prepare_v2(c->L->db, "SELECT seq, entry FROM _ledger WHERE seq > ?1 ORDER BY seq",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, from);
+        while (ok && sqlite3_step(st) == SQLITE_ROW) {
+            sqlite3_int64 seq = sqlite3_column_int64(st, 0), type, id;
+            size_t n =
+                decode(sqlite3_column_blob(st, 1), sqlite3_column_bytes(st, 1), &c->it, &c->cap);
+            const codec_item *it = c->it;
+            if (!n || it[0].kind != CI_ARRAY || !int_at(it, n, 1, &type))
+                continue;
+            if (type >= LEDGER_INSERT && type <= LEDGER_DELETE && int_at(it, n, 2, &id) &&
+                id == tbl) {
+                rowent r;
+                if (parse_row(c, seq, it, n, &r))
+                    apply(c, &t, &r, seq);
+                rowent_free(&r);
+            } else if (type == LEDGER_UNTRACK && int_at(it, n, 2, &id) && id == tbl) {
+                ok = 0;
+            } else if (type == LEDGER_SCHEMA && n > 3 && it[3].kind == CI_ARRAY) {
+                size_t j = 4;
+                for (size_t k = 0; ok && k < it[3].count && j < n; k++, j = next(it, n, j)) {
+                    int good = 1;
+                    char *ty = text_at(it, n, j + 1, &good), *nm = text_at(it, n, j + 2, &good);
+                    char *nsql = text_at(it, n, j + 4, &good);
+                    char *old = it[j].count == 5 ? text_at(it, n, j + 5, &good) : NULL;
+                    if (good && ty && nm && !strcmp(ty, "table") &&
+                        !strcmp(old ? old : nm, t.name)) {
+                        if (!nsql)
+                            ok = 0; /* dropped */
+                        else if (migrate(c, &t, nm, nsql) != SQLITE_OK) {
+                            problem(c, "table", seq, "can't replay the change to %s: %s", nm,
+                                    sqlite3_errmsg(c->s));
+                            ok = 0;
+                        }
+                    }
+                    sqlite3_free(ty);
+                    sqlite3_free(nm);
+                    sqlite3_free(nsql);
+                    sqlite3_free(old);
+                }
+            }
+        }
+        sqlite3_finalize(st);
+        if (ok)
+            compare(c, &t, name_now);
+    }
+    if (t.name) {
+        char *drop = sqlite3_mprintf("DROP TABLE IF EXISTS main.\"%w\"", t.name);
+        if (drop)
+            sexec(c, drop);
+        sqlite3_free(drop);
+    }
+    table_free(&t);
+}
+
+static void pass_tables(chk *c) {
+    /* Read the list into memory first: DROP TABLE fails while any statement is open. */
+    typedef struct {
+        sqlite3_int64 tbl, seq;
+        char *name, *sql;
+    } tracked_table;
+    tracked_table *v = NULL;
+    size_t n = 0, cap = 0;
+    sqlite3_stmt *st;
+    if (sqlite3_prepare_v2(c->s, "SELECT tbl, seq, name, sql FROM chk.tables WHERE active", -1, &st,
+                           NULL) != SQLITE_OK)
+        return;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        if (n == cap) {
+            cap = cap ? 2 * cap : 8;
+            tracked_table *p = sqlite3_realloc64(v, sizeof *p * cap);
+            if (!p)
+                break;
+            v = p;
+        }
+        v[n].tbl = sqlite3_column_int64(st, 0);
+        v[n].seq = sqlite3_column_int64(st, 1);
+        v[n].name = sqlite3_mprintf("%s", sqlite3_column_text(st, 2));
+        v[n].sql = sqlite3_mprintf("%s", sqlite3_column_text(st, 3));
+        n++;
+    }
+    sqlite3_finalize(st);
+    c->replaying = 1;
+    for (size_t i = 0; i < n; i++) {
+        if (v[i].name && v[i].sql)
+            replay(c, v[i].tbl, v[i].name, v[i].seq, v[i].sql);
+        sqlite3_free(v[i].name);
+        sqlite3_free(v[i].sql);
+    }
+    c->replaying = 0;
+    sqlite3_free(v);
+}
+
+/* ---- Schema ---- */
+
+static void pass_schema(chk *c) {
+    sqlite3_stmt *st;
+    /* Changes not logged yet: _ledger_schema is what was last logged. */
+    if (sqlite3_prepare_v2(c->L->db,
+                           "SELECT type, name FROM (SELECT type, name, sql FROM main.sqlite_schema "
+                           "WHERE name NOT LIKE '\\_ledger%' ESCAPE '\\' AND name NOT LIKE "
+                           "'sqlite\\_%' ESCAPE '\\' EXCEPT SELECT type, name, sql FROM "
+                           "_ledger_schema) UNION SELECT type, name FROM (SELECT type, name, sql "
+                           "FROM _ledger_schema EXCEPT SELECT type, name, sql FROM "
+                           "main.sqlite_schema)",
+                           -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW)
+            problem(c, "schema", -1, "%s %s changed without ledger_exec()",
+                    sqlite3_column_text(st, 0), sqlite3_column_text(st, 1));
+        sqlite3_finalize(st);
+    }
+    /* Tracking triggers that are missing or were made for another version of the table. */
+    if (sqlite3_prepare_v2(
+            c->L->db,
+            "SELECT name FROM _ledger_tables lt WHERE active AND (sql IS NOT "
+            "(SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = lt.name) "
+            "OR (SELECT count(*) FROM main.sqlite_schema WHERE type = 'trigger' AND name IN "
+            "('_ledger_' || tbl || '_insert', '_ledger_' || tbl || '_update', "
+            "'_ledger_' || tbl || '_delete')) <> 3)",
+            -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW)
+            problem(c, "schema", -1,
+                    "%s: its tracking triggers are missing or out of date, so changes may not "
+                    "be logged; run SELECT ledger_exec('')",
+                    sqlite3_column_text(st, 0));
+        sqlite3_finalize(st);
+    }
+}
+
+static void fn_check(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    (void)argv;
+    ledger *L = sqlite3_user_data(ctx);
+    char *err = NULL;
+    L->cfg_loaded = 0; /* read _ledger_meta again: it is one of the things checked */
+    int rc = ledger_config(L, &err);
+    if (rc != SQLITE_OK) {
+        ledger_result_error(ctx, rc, err);
+        return;
+    }
+    chk c;
+    memset(&c, 0, sizeof c);
+    c.L = L;
+    rc = sqlite3_open(":memory:", &c.s);
+    if (rc == SQLITE_OK)
+        rc = sexec(&c, "ATTACH ':memory:' AS chk;"
+                       "CREATE TABLE chk.problems(kind TEXT, seq INTEGER, detail TEXT);"
+                       "CREATE TABLE chk.tables(tbl INTEGER PRIMARY KEY, name TEXT, active INT, "
+                       "seq INT, sql TEXT);"
+                       "CREATE TABLE chk.registry(tbl, name, active);"
+                       "CREATE TABLE chk.want(k BLOB PRIMARY KEY, r BLOB, d TEXT);"
+                       "CREATE TABLE chk.have(k BLOB PRIMARY KEY, r BLOB, d TEXT);");
+    if (rc == SQLITE_OK) /* fails without a vault: then every lookup finds nothing */
+        sqlite3_prepare_v2(L->db, "SELECT salt, payload FROM _ledger_vault WHERE seq = ?1", -1,
+                           &c.vault, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_int64 leaves = pass_log(&c);
+        pass_registry(&c);
+        pass_tree(&c, (uint64_t)leaves);
+        pass_schema(&c);
+        pass_tables(&c);
+        if (c.problems > MAX_PROBLEMS) {
+            int more = c.problems - MAX_PROBLEMS;
+            c.problems = 0;
+            problem(&c, "check", -1, "%d more problems not listed", more);
+        }
+        sqlite3_stmt *st;
+        rc = sqlite3_prepare_v2(c.s,
+                                "SELECT json_group_array(json_object('check', kind, 'seq', seq, "
+                                "'detail', detail)) FROM (SELECT * FROM chk.problems ORDER BY "
+                                "rowid)",
+                                -1, &st, NULL);
+        if (rc == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
+            sqlite3_result_text(ctx, (const char *)sqlite3_column_text(st, 0), -1,
+                                SQLITE_TRANSIENT);
+        else
+            rc = SQLITE_ERROR;
+        sqlite3_finalize(st);
+    }
+    if (rc != SQLITE_OK)
+        ledger_result_error(ctx, rc,
+                            sqlite3_mprintf("ledger: check failed: %s",
+                                            c.s ? sqlite3_errmsg(c.s) : "out of memory"));
+    sqlite3_finalize(c.vault);
+    sqlite3_close(c.s);
+    sqlite3_free(c.it);
+    sqlite3_free(c.pit);
+}
+
+int check_register(sqlite3 *db, ledger *L) {
+    return sqlite3_create_function(db, "ledger_check", 0, SQLITE_UTF8 | SQLITE_DIRECTONLY, L,
+                                   fn_check, NULL, NULL);
+}

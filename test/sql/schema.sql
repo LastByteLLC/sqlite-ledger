@@ -74,6 +74,8 @@ SELECT ledger_size() = (SELECT n FROM mark);
 SELECT ledger_exec('SELECT 1') = 1;
 SELECT ledger_size() = (SELECT n FROM mark);
 
+SELECT ledger_check() = '[]';
+
 -- The mirror matches the schema, and every entry is still provable.
 SELECT count(*) = 0 FROM (
   SELECT type, name, sql FROM main.sqlite_schema WHERE name NOT LIKE '\_ledger%' ESCAPE '\'

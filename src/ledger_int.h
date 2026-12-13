@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "codec.h"
+
 #define LEDGER_FORMAT_VERSION 1
 
 /* Entry types (FORMAT.md §2). */
@@ -63,11 +65,37 @@ int ledger_config(ledger *L, char **err);
 int ledger_write(ledger *L, const char *sql, int nargs, const sqlite3_int64 *ints,
                  const void *const *blobs, const size_t *lens);
 
+/* The INIT entry for these options (FORMAT.md §2). Returns its size. */
+size_t ledger_init_entry(int erasable, int row_index, uint8_t *buf, size_t cap);
+
+/* A table as the tracking triggers see it. */
+typedef struct {
+    char *name, *sql; /* as in sqlite_schema */
+    int ncols, nkey;
+    char **cols; /* stored columns in order (generated columns excluded) */
+    int *key;    /* key[k] = index in cols of the k-th primary-key column */
+} ledger_table;
+
+/* Describes main.<name> (matched without case). Fails for internal and virtual tables and
+ * tables without a PRIMARY KEY. Free with table_free, also after a failure. */
+int table_describe(sqlite3 *db, const char *name, ledger_table *t, char **err);
+void table_free(ledger_table *t);
+
+/* Registers ledger_check. */
+int check_register(sqlite3 *db, ledger *L);
+
 /* Registers ledger_track, ledger_untrack and _ledger_append. */
 int track_register(sqlite3 *db, ledger *L);
 
+/* Converts an SQLite value; text and blobs point into v. */
+void ledger_value(sqlite3_value *v, codec_value *out);
+
 /* Drops (create = 0) or makes (create = 1) the tracking triggers of every tracked table. */
 int track_triggers(ledger *L, int create, char **err);
+
+/* Finds tracked tables whose triggers are missing or were made for different table SQL.
+ * fix: remakes them; else fails naming the first. */
+int track_stale(ledger *L, int fix, char **err);
 
 /* Sets the authorizer and registers ledger_exec. */
 int schema_register(sqlite3 *db, ledger *L);

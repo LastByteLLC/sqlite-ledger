@@ -47,7 +47,7 @@ static size_t encode_txn(sqlite3_int64 ts, uint8_t *buf, size_t cap) {
 }
 
 /* INIT [0, version, [[name, value], ...]]: every option, sorted by name. */
-static size_t encode_init(int erasable, int row_index, uint8_t *buf, size_t cap) {
+size_t ledger_init_entry(int erasable, int row_index, uint8_t *buf, size_t cap) {
     QCBOREncodeContext e;
     QCBOREncode_Init(&e, (UsefulBuf){buf, cap});
     QCBOREncode_OpenArray(&e);
@@ -304,8 +304,8 @@ static int create_tables(ledger *L, int erasable, int row_index, char **err) {
     } T[] = {
         {"_ledger_meta", "(key TEXT PRIMARY KEY, value) WITHOUT ROWID", 0},
         {"_ledger", "(seq INTEGER PRIMARY KEY, entry BLOB NOT NULL)", 1},
-        {"_ledger_tables", "(tbl INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL)",
-         0},
+        {"_ledger_tables",
+         "(tbl INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL, sql TEXT)", 0},
         {"_ledger_mmr", "(idx INTEGER PRIMARY KEY, hash BLOB NOT NULL)", 1},
         {"_ledger_vault", "(seq INTEGER PRIMARY KEY, salt BLOB NOT NULL, payload BLOB NOT NULL)",
          0},
@@ -361,7 +361,7 @@ int ledger_init_db(ledger *L, const char *json, char **err) {
         return rc;
 
     uint8_t buf[64];
-    size_t n = encode_init(erasable, row_index, buf, sizeof buf);
+    size_t n = ledger_init_entry(erasable, row_index, buf, sizeof buf);
     rc = sqlite3_exec(L->db, "SAVEPOINT ledger_init", NULL, NULL, err);
     if (rc != SQLITE_OK)
         return rc;
@@ -478,6 +478,25 @@ static void fn_peaks(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
 
 #ifdef LEDGER_TESTING
 /* Test builds only: append raw entry bytes. */
+/* Runs SQL as the extension (guards and authorizer let it through), to tamper in tests. */
+static void fn_test_raw(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    ledger *L = sqlite3_user_data(ctx);
+    char *err = NULL;
+    int ddl = L->ddl;
+    L->writing++;
+    L->ddl = LEDGER_DDL_INTERNAL;
+    int rc = sqlite3_exec(L->db, (const char *)sqlite3_value_text(argv[0]), NULL, NULL, &err);
+    L->writing--;
+    L->ddl = ddl;
+    if (rc != SQLITE_OK) {
+        ledger_result_error(ctx, rc, sqlite3_mprintf("%s", err));
+        sqlite3_free(err);
+        return;
+    }
+    sqlite3_result_int(ctx, 1);
+}
+
 static void fn_test_append(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc;
     char *err = NULL;
@@ -509,6 +528,9 @@ ledger *store_open(sqlite3 *db) {
     if (rc == SQLITE_OK)
         rc = sqlite3_create_function(db, "ledger_peaks", -1, SQLITE_UTF8, L, fn_peaks, NULL, NULL);
 #ifdef LEDGER_TESTING
+    if (rc == SQLITE_OK)
+        rc = sqlite3_create_function(db, "ledger_test_raw", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, L,
+                                     fn_test_raw, NULL, NULL);
     if (rc == SQLITE_OK)
         rc = sqlite3_create_function(db, "ledger_test_append", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY,
                                      L, fn_test_append, NULL, NULL);

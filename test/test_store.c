@@ -207,6 +207,29 @@ int main(int argc, char **argv) {
               "AND entry = x'8304F68184657461626C65617AF671435245415445205441424C45207A287829'") ==
           1);
     CHECK(sqlite3_close(db) == SQLITE_OK);
+
+    /* A column added without the extension: the tracking triggers no longer name every
+     * column, so writes through them fail (even one that changes only the new column). */
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
+    exec(db, "ALTER TABLE t ADD COLUMN w DEFAULT 9");
+    CHECK(sqlite3_close(db) == SQLITE_OK);
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
+    sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
+    CHECK(sqlite3_load_extension(db, argv[1], "sqlite3_ledger_init", NULL) == SQLITE_OK);
+    sqlite3_int64 before = one(db, "SELECT ledger_size()");
+    CHECK(sqlite3_exec(db, "UPDATE t SET w = 5 WHERE id = 1", NULL, NULL, &err) != SQLITE_OK);
+    CHECK(err && strstr(err, "t was changed without ledger_exec()"));
+    sqlite3_free(err);
+    CHECK(one(db, "SELECT ledger_size()") == before);
+    /* Any top-level ledger call logs the change and remakes the triggers. */
+    exec(db, "SELECT ledger_exec('')");
+    exec(db, "UPDATE t SET w = 5 WHERE id = 1");
+    /* [2, 1, [1], 4, h'<hash of [[9], [5]]>'] (the ledger is erasable) */
+    CHECK(one(db, "SELECT substr(hex(entry), 1, 16) = '8502018101045820' AND hex(payload) = "
+                  "'8281098105' FROM _ledger JOIN _ledger_vault USING (seq) "
+                  "WHERE seq = (SELECT max(seq) FROM _ledger)") == 1);
+    CHECK(one(db, "SELECT ledger_check() = '[]'") == 1);
+    CHECK(sqlite3_close(db) == SQLITE_OK);
     remove(path);
     sqlite3_close(keep);
 

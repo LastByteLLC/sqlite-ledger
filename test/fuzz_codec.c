@@ -12,8 +12,17 @@
 int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n);
 
 int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
-    if (codec_canonical(d, n) && !codec_canonical(d, n))
+    int ok = codec_canonical(d, n);
+    codec_item items[64];
+    size_t k = codec_items(d, n, items, 64);
+    if ((k > 0) != ok) /* the item decoder accepts exactly the canonical entries */
         abort();
+    for (size_t i = 0; i < k && i < 64; i++) /* strings stay inside the input */
+        if ((items[i].kind == CI_BIGNUM ||
+             (items[i].kind == CI_VALUE &&
+              (items[i].v.type == CV_TEXT || items[i].v.type == CV_BLOB))) &&
+            (items[i].v.p < d || items[i].v.p + items[i].v.n > d + n))
+            abort();
     codec_utf8(d, n);
     return 0;
 }
