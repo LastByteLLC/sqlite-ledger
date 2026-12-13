@@ -21,13 +21,16 @@ else
   SHARED := -shared
 endif
 
-VENDOR_SRC := vendor/sha-2/sha-256.c
+# QCBOR_DISABLE_FLOAT_HW_USE drops <fenv.h>/<math.h> (absent in wasi-libc). It only
+# disables float dates and float<->int decode conversions; shortest-form float
+# encoding, which deterministic CBOR needs, stays on.
+VENDOR_SRC := vendor/sha-2/sha-256.c $(wildcard vendor/qcbor/src/*.c)
 SRC := $(wildcard src/*.c)
-HDR := $(wildcard src/*.h) vendor/sha-2/sha-256.h
-INC := -Ivendor/sha-2
+HDR := $(wildcard src/*.h) $(wildcard vendor/*/*.h vendor/*/src/*.h vendor/*/inc/qcbor/*.h)
+INC := -Ivendor/sha-2 -Ivendor/qcbor/inc -Ivendor/qcbor/inc/qcbor -DQCBOR_DISABLE_FLOAT_HW_USE
 LIB := build/ledger.$(EXT)
 FMT := $(SRC) $(wildcard src/*.h) $(wildcard test/*.c)
-TESTS := build/test_load build/test_sha256
+TESTS := build/test_load build/test_sha256 build/test_cbor
 
 .PHONY: all test wasm format format-check lint clean
 
@@ -42,11 +45,15 @@ $(LIB): $(SRC) $(VENDOR_SRC) $(HDR) | build
 build/test_load: test/test_load.c | build
 	$(CC) $(STD) $(WARN) $(CFLAGS) $(SQLITE_CFLAGS) -o $@ $< $(SQLITE_LIBS)
 
-build/test_sha256: test/test_sha256.c $(VENDOR_SRC) | build
-	$(CC) $(STD) $(WARN) $(CFLAGS) $(INC) -o $@ $< $(VENDOR_SRC)
+build/test_sha256: test/test_sha256.c vendor/sha-2/sha-256.c | build
+	$(CC) $(STD) $(WARN) $(CFLAGS) $(INC) -o $@ $^
+
+build/test_cbor: test/test_cbor.c $(wildcard vendor/qcbor/src/*.c) | build
+	$(CC) $(STD) $(WARN) $(CFLAGS) $(INC) -o $@ $^
 
 test: $(LIB) $(TESTS)
 	./build/test_sha256
+	./build/test_cbor
 	./build/test_load build/ledger
 
 # Static wasm32 archive to link into a WebAssembly SQLite build (built with

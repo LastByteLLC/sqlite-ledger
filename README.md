@@ -16,7 +16,7 @@ the log takes O(log n) hashes, and so does proving that a newer log only appends
 
 ```sh
 make            # builds build/ledger.so (Linux) or build/ledger.dylib (macOS)
-make test       # SHA-256 test vectors + loads the extension into SQLite
+make test       # SHA-256 + CBOR checks, then loads the extension into SQLite
 make wasm       # builds build/ledger-wasm32.a (needs wasi-sdk, see below)
 ```
 
@@ -48,8 +48,14 @@ SELECT ledger_verify_inclusion(leaf_hash, 42, 1000, proof, peaks);         -- 1 
 SELECT ledger_consistency(500, 1000);
 SELECT ledger_verify_consistency(500, 1000, proof, old_peaks, new_peaks);
 
--- Full audit: rehash every entry and node. Returns NULL if intact, else the first bad seq. O(n)
-SELECT ledger_audit();
+-- Schema changes go through the ledger so they are logged too.
+SELECT ledger_exec('ALTER TABLE accounts ADD COLUMN note TEXT');
+
+-- Integrity check: one row per problem (tree, table contents, schema). Empty = intact. O(n)
+SELECT * FROM ledger_check();
+
+-- Undo everything after entry 1000. The undo is itself logged, plus a REWIND entry.
+SELECT ledger_rewind(1000, 'revert bad import');
 ```
 
 The `ledger_verify_*` functions never read the database. They only take hashes and a proof, so
@@ -60,14 +66,17 @@ only used internally.
 
 ### How it works (proposed)
 
+The full design, the decisions behind it and the build order are in
+[docs/DESIGN.md](docs/DESIGN.md).
+
 The MMR follows
 [draft-bryce-cose-receipts-mmr-profile-02](https://datatracker.ietf.org/doc/html/draft-bryce-cose-receipts-mmr-profile-02),
 which the IETF SCITT working group now carries on as `draft-ietf-scitt-receipts-mmr-profile`.
 
 - **Capture:** triggers, not `sqlite3_preupdate_hook`. The preupdate hook only exists in SQLite
   builds compiled with `SQLITE_ENABLE_PREUPDATE_HOOK`; triggers work in every build.
-- **Entry:** `seq, ts, tbl, op, row_key, old, new`. `old` and `new` are a canonical
-  serialization of the row, so every platform hashes the same bytes.
+- **Entry:** deterministic CBOR (RFC 8949 §4.2.1), so every platform hashes the same bytes.
+  UPDATE stores only the changed columns, with their old and new values.
 - **Layout:** nodes are numbered 0, 1, 2, … in postorder, so a parent always comes after its
   children and a node is never moved or rewritten. Leaf `e` sits at node `2e - popcount(e)`.
   ```
@@ -101,7 +110,7 @@ system, a signed checkpoint, a SCITT transparency service). Later, ask the datab
 appended to since then.
 
 Proofs check the entries you ask about in O(log n). To find tampering in an entry nobody has asked
-about, `ledger_audit()` has to rehash the whole log.
+about, `ledger_check()` has to rehash the whole log.
 
 ## WebAssembly
 
@@ -125,11 +134,15 @@ All dependencies are copied into `vendor/`, so there is nothing to install apart
 | Library | Version | License | Used for |
 |---------|---------|---------|----------|
 | [amosnier/sha-2](https://github.com/amosnier/sha-2) | commit `565f650` | Unlicense / 0BSD | SHA-256 |
+| [QCBOR](https://github.com/laurencelundblade/QCBOR) | v1.7.0 | BSD-3-Clause | Deterministic CBOR entries; later, COSE receipts |
 
-It was picked because it is portable C with no undefined behavior, no allocation and no
-platform-specific code, which keeps WebAssembly builds working. `make test` checks it against
-the NIST FIPS 180-4 test vectors. The native library is built with `-fvisibility=hidden` and
-exports only `sqlite3_ledger_init`, so its SHA-256 functions cannot clash with the application's.
+Both are portable C with no allocation and no platform-specific code, which keeps WebAssembly
+builds working. QCBOR is built with `QCBOR_DISABLE_FLOAT_HW_USE`, because wasi-libc has no
+`<fenv.h>`. That flag only turns off float dates and float-to-integer decode conversions, which
+the ledger does not use. `make test` checks SHA-256 against the NIST FIPS 180-4 vectors, and checks
+QCBOR's deterministic encodings against examples from RFC 8949 Appendix A. Only the QCBOR
+sources the build needs are copied (`src/`, `inc/qcbor/`, `LICENSE`). The native library is built with `-fvisibility=hidden` and
+exports only `sqlite3_ledger_init`, so the vendored functions cannot clash with the application's.
 Vendored files are left out of `make format` and `make lint`.
 
 ## Requirements
@@ -163,7 +176,7 @@ make format-check CLANG_FORMAT="uvx clang-format@23.1.5"
 | Command | What it does |
 |---------|--------------|
 | `make` | Build the extension with `-std=c11 -Wall -Wextra -Wpedantic -Werror` |
-| `make test` | Run the SHA-256 test vectors, then load the extension into an in-memory database |
+| `make test` | Run the SHA-256 and CBOR checks, then load the extension into an in-memory database |
 | `make wasm` | Build the wasm32 static archive (`WASI_SDK=/path/to/wasi-sdk`) |
 | `make format` | Reformat sources in place (`.clang-format`) |
 | `make format-check` | Exit non-zero if any file needs reformatting |
@@ -180,8 +193,11 @@ The SQLite entry point is `sqlite3_ledger_init`. SQLite derives this name from t
 ```
 src/ledger.c         extension source
 vendor/sha-2/        vendored SHA-256 (with its LICENSE.md)
+vendor/qcbor/        vendored QCBOR (with its LICENSE)
 test/test_load.c     load/smoke test (links against libsqlite3)
 test/test_sha256.c   NIST SHA-256 vectors
+test/test_cbor.c     QCBOR deterministic-encoding checks
+docs/DESIGN.md       design decisions and build order
 .github/workflows/   CI: lint, build/test on Linux (gcc, clang) and macOS (clang), wasm32 build
 ```
 
