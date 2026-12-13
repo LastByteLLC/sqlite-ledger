@@ -36,11 +36,11 @@ typedef struct ledger {
     sqlite3_int64 txn_seq; /* and its seq */
     int cfg_loaded;        /* erasable and row_index are read from _ledger_meta */
     int erasable, row_index;
-    int inited;  /* this connection has seen the ledger tables (the authorizer's cue) */
-    int ddl;     /* LEDGER_DDL_*: whose DDL is running */
-    int saw_ddl; /* the authorizer saw DDL while ledger_exec prepared a statement */
+    int inited;    /* this connection has seen the ledger tables (the authorizer's cue) */
+    int ddl;       /* LEDGER_DDL_*: whose DDL is running */
+    int saw_ddl;   /* the authorizer saw DDL while ledger_exec prepared a statement */
     char *dropped; /* tables the running ledger_exec drops, each followed by '\n' */
-    int syncing; /* schema_sync is appending */
+    int syncing;   /* schema_sync is appending */
 } ledger;
 
 enum { LEDGER_DDL_USER = 1, LEDGER_DDL_INTERNAL = 2 };

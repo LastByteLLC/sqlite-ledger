@@ -306,8 +306,11 @@ static int snapshot_bytes(const char *path, uint8_t hash[32], uint8_t **image,
     if (rc == SQLITE_OK && image) {
         if (size <= 0 || size > INT_MAX)
             rc = fail(err, SQLITE_TOOBIG, "checkpoint is too large for in-memory replay");
-        else if (!(*image = sqlite3_malloc64((sqlite3_uint64)size)))
-            rc = SQLITE_NOMEM;
+        else {
+            *image = sqlite3_malloc64((sqlite3_uint64)size);
+            if (!*image)
+                rc = SQLITE_NOMEM;
+        }
     }
     struct Sha_256 sha;
     sha_256_init(&sha, hash);
@@ -361,7 +364,7 @@ static int image_open(sqlite3 **db, uint8_t **image, sqlite3_int64 bytes, char *
 
 int checkpoint_open(ledger *L, const char *path, sqlite3 **snapshot, sqlite3_int64 *prefix,
                     char **err) {
-    uint8_t hash[32], *image = NULL;
+    uint8_t hash[32] = {0}, *image = NULL;
     sqlite3_int64 bytes = 0;
     *prefix = 0;
     if (snapshot)
@@ -458,13 +461,13 @@ static int attest_file(const char *path, sqlite3_int64 leaves, const uint8_t *pe
     if (rc == SQLITE_OK) {
         uint8_t actual[MMR_MAX * MMR_HASH];
         if (size != leaves || ledger_accumulator(&file, size, actual) != np ||
-            memcmp(peaks, actual, (size_t)np * MMR_HASH))
+            memcmp(peaks, actual, (size_t)np * MMR_HASH) != 0)
             rc = fail(err, SQLITE_CORRUPT, "exported checkpoint has a different ledger prefix");
     }
     char *problems = NULL;
     if (rc == SQLITE_OK)
         rc = ledger_check_db(&file, NULL, 0, &problems, err);
-    if (rc == SQLITE_OK && strcmp(problems, "[]"))
+    if (rc == SQLITE_OK && strcmp(problems, "[]") != 0)
         rc = fail(err, SQLITE_CORRUPT, "exported checkpoint failed ledger_check()");
     sqlite3_free(problems);
     sqlite3_close(db);
@@ -483,7 +486,7 @@ static int write_checkpoint(ledger *L, const char *path, sqlite3_int64 *seq, cha
         rc = fail(err, SQLITE_MISUSE, "checkpoints are disabled for erasable ledgers");
     if (rc == SQLITE_OK)
         rc = ledger_check_db(&from, NULL, 0, &problems, err);
-    if (rc == SQLITE_OK && strcmp(problems, "[]"))
+    if (rc == SQLITE_OK && strcmp(problems, "[]") != 0)
         rc = fail(err, SQLITE_CORRUPT, "checkpoint source failed ledger_check()");
     sqlite3_free(problems);
     if (rc == SQLITE_OK)
@@ -506,7 +509,7 @@ static int write_checkpoint(ledger *L, const char *path, sqlite3_int64 *seq, cha
     if (rc == SQLITE_OK) {
         uint8_t live[MMR_MAX * MMR_HASH];
         if (size != latest || ledger_accumulator(L, latest, live) != np ||
-            memcmp(live, peaks, (size_t)np * MMR_HASH))
+            memcmp(live, peaks, (size_t)np * MMR_HASH) != 0)
             rc = fail(err, SQLITE_BUSY,
                       "ledger changed while checkpointing; no receipt was written");
     }

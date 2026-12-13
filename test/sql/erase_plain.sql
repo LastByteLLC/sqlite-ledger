@@ -15,7 +15,7 @@ BEGIN
 END;
 UPDATE t SET id=2;
 UPDATE mark SET n=ledger_size();
--- error: can't rewind a table with TEMP triggers
+-- error: can't rewind t: its trigger local_update would run on the undo writes
 SELECT ledger_rewind((SELECT target FROM mark),NULL);
 SELECT ledger_size()=n FROM mark;
 SELECT id=2 FROM t;

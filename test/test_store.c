@@ -266,8 +266,9 @@ int main(int argc, char **argv) {
                   "(SELECT count(*) FROM temp._ledger_rowidx) + (SELECT count(*) FROM "
                   "temp._ledger_schema) + (SELECT count(*) FROM temp._ledger_columns) + (SELECT "
                   "count(*) FROM temp._ledger_names)") == 0);
-    CHECK(one(db, "SELECT group_concat(op) = 'track,insert,insert,update,schema,schema,schema,delete' "
-                  "FROM ledger_changes(0)") == 1);
+    CHECK(one(db,
+              "SELECT group_concat(op) = 'track,insert,insert,update,schema,schema,schema,delete' "
+              "FROM ledger_changes(0)") == 1);
     CHECK(one(db, "SELECT count(*) FROM ledger_history('t', 1)") == 2);
     CHECK(one(db, "SELECT ledger_check() = '[]'") == 1);
     CHECK(one(db, "SELECT ledger_rewind(ledger_size() - 3, 'undo')") == 1);

@@ -288,7 +288,10 @@ static int remade(ledger *L, char **err) {
         "SELECT 1 FROM main.sqlite_schema s, main._ledger_tables t WHERE s.type = 'table' AND "
         "s.name = ?1 COLLATE NOCASE AND t.name = ?1 COLLATE NOCASE AND t.active >= 0",
         -1, &st, NULL);
-    for (char *p = L->dropped, *nl; rc == SQLITE_OK && p && (nl = strchr(p, '\n')); p = nl + 1) {
+    for (char *p = L->dropped, *nl = NULL; rc == SQLITE_OK && p; p = nl + 1) {
+        nl = strchr(p, '\n');
+        if (!nl)
+            break;
         sqlite3_bind_text(st, 1, p, (int)(nl - p), SQLITE_STATIC);
         if (sqlite3_step(st) == SQLITE_ROW) {
             *err = sqlite3_mprintf("ledger: %.*s is dropped and made again in one ledger_exec; "

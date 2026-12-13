@@ -517,16 +517,18 @@ static void track_entry(chk *c, sqlite3_int64 seq, const codec_item *it, size_t 
         name = text_at(it, n, 3, &ok);
         create = text_at(it, n, 4, &ok);
         /* A new tbl, or the same table tracked again under its name. */
-        sql = ok && name && create
-                  ? sqlite3_mprintf("INSERT INTO chk.tables VALUES (%lld, %Q, 1, %lld, %Q) "
-                                    "ON CONFLICT(tbl) DO UPDATE SET active = 1, seq = excluded.seq, "
-                                    "sql = excluded.sql WHERE active = 0 AND name = excluded.name",
-                                    tbl, name, seq, create)
-                  : NULL;
+        sql =
+            ok && name && create
+                ? sqlite3_mprintf("INSERT INTO chk.tables VALUES (%lld, %Q, 1, %lld, %Q) "
+                                  "ON CONFLICT(tbl) DO UPDATE SET active = 1, seq = excluded.seq, "
+                                  "sql = excluded.sql WHERE active = 0 AND name = excluded.name",
+                                  tbl, name, seq, create)
+                : NULL;
         if (sql)
             logged_schema(c, seq, "table", name, create);
     } else {
-        sql = sqlite3_mprintf("UPDATE chk.tables SET active = 0 WHERE tbl = %lld AND active = 1", tbl);
+        sql = sqlite3_mprintf("UPDATE chk.tables SET active = 0 WHERE tbl = %lld AND active = 1",
+                              tbl);
     }
     if (!sql || sexec(c, sql) != SQLITE_OK || sqlite3_changes(c->s) != 1)
         problem(c, "entry", seq, "%s of table %lld doesn't follow from the log",
@@ -639,7 +641,7 @@ static sqlite3_int64 pass_log(chk *c) {
             } else {
                 int np = ledger_accumulator(c->L, it[2].v.i, peaks);
                 if (np <= 0 || it[3].v.n != (size_t)np * MMR_HASH ||
-                    memcmp(peaks, it[3].v.p, it[3].v.n))
+                    memcmp(peaks, it[3].v.p, it[3].v.n) != 0)
                     problem(c, "entry", seq, "CHECKPOINT peaks do not match its ledger prefix");
             }
             break;
@@ -1317,8 +1319,8 @@ static void pass_tables(chk *c) {
     tracked_table *v = NULL;
     size_t n = 0, cap = 0;
     sqlite3_stmt *st;
-    if (sqlite3_prepare_v2(c->s, "SELECT tbl, seq, name, sql FROM chk.tables WHERE active = 1", -1, &st,
-                           NULL) != SQLITE_OK)
+    if (sqlite3_prepare_v2(c->s, "SELECT tbl, seq, name, sql FROM chk.tables WHERE active = 1", -1,
+                           &st, NULL) != SQLITE_OK)
         return;
     while (sqlite3_step(st) == SQLITE_ROW) {
         if (n == cap) {
@@ -1390,8 +1392,8 @@ static void pass_schema(chk *c) {
         sqlite3_finalize(st);
     }
     /* A trigger name alone cannot establish that the trigger records row changes. */
-    if (sqlite3_prepare_v2(c->L->db, "SELECT tbl, name FROM main._ledger_tables WHERE active = 1", -1,
-                           &st, NULL) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(c->L->db, "SELECT tbl, name FROM main._ledger_tables WHERE active = 1",
+                           -1, &st, NULL) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW) {
             const char *name = (const char *)sqlite3_column_text(st, 1);
             int match = 0;
@@ -1598,8 +1600,9 @@ static int describe_tbl(ledger *L, sqlite3_int64 tbl, ledger_table *t, char **er
     sqlite3_stmt *st;
     char *name = NULL;
     memset(t, 0, sizeof *t);
-    if (sqlite3_prepare_v2(L->db, "SELECT name FROM main._ledger_tables WHERE tbl = ?1 AND active = 1",
-                           -1, &st, NULL) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(L->db,
+                           "SELECT name FROM main._ledger_tables WHERE tbl = ?1 AND active = 1", -1,
+                           &st, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(st, 1, tbl);
         if (sqlite3_step(st) == SQLITE_ROW)
             name = sqlite3_mprintf("%s", sqlite3_column_text(st, 0));
@@ -1675,12 +1678,15 @@ static int rewind_log(chk *c, sqlite3_int64 target, const char *reason, sqlite3_
         return rfail(err, SQLITE_RANGE, "seq must be from 0 to %lld", size - 1);
     /* Only to a state that existed: the end of a transaction (ISSUES R7). */
     sqlite3_stmt *st;
-    rc = sqlite3_prepare_v2(L->db, "SELECT substr(entry, 1, 2) = x'8208' FROM main._ledger "
-                                   "WHERE seq = ?1", -1, &st, NULL);
+    rc = sqlite3_prepare_v2(L->db,
+                            "SELECT substr(entry, 1, 2) = x'8208' FROM main._ledger "
+                            "WHERE seq = ?1",
+                            -1, &st, NULL);
     if (rc != SQLITE_OK)
         return rc;
     sqlite3_bind_int64(st, 1, target + 1);
-    int boundary = target == size - 1 || (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0));
+    int boundary =
+        target == size - 1 || (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0));
     sqlite3_finalize(st);
     if (!boundary)
         return rfail(err, SQLITE_RANGE,

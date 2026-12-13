@@ -520,8 +520,8 @@ int track_stale(ledger *L, int fix, char **err) {
 
 int track_triggers(ledger *L, int create, char **err) {
     sqlite3_stmt *st;
-    int rc = sqlite3_prepare_v2(L->db, "SELECT tbl, name FROM main._ledger_tables WHERE active = 1", -1,
-                                &st, NULL);
+    int rc = sqlite3_prepare_v2(L->db, "SELECT tbl, name FROM main._ledger_tables WHERE active = 1",
+                                -1, &st, NULL);
     while (rc == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
         sqlite3_int64 tbl = sqlite3_column_int64(st, 0);
         if (!create) {
