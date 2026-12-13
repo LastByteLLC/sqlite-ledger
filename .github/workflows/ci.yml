@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned so formatting/lint results are identical locally and in CI.
+  CLANG_FORMAT_VERSION: "23.1.5"
+  CLANG_TIDY_VERSION: "23.1.6"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+      - run: pipx install "clang-format==$CLANG_FORMAT_VERSION" && pipx install "clang-tidy==$CLANG_TIDY_VERSION"
+      - run: make format-check
+      - run: make lint
+
+  build-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, cc: gcc }
+          - { os: ubuntu-latest, cc: clang }
+          - { os: macos-latest, cc: clang }
+    runs-on: ${{ matrix.os }}
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+      # Apple's system SQLite disables extension loading; use Homebrew's.
+      - if: runner.os == 'macOS'
+        run: |
+          brew install sqlite pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix sqlite)/lib/pkgconfig" >> "$GITHUB_ENV"
+      - run: $CC --version
+      - run: make test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ledger-${{ matrix.os }}-${{ matrix.cc }}
+          path: build/ledger.*
+          if-no-files-found: error
