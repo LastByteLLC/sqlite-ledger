@@ -1,0 +1,62 @@
+/*
+ * Entry codec: deterministic CBOR (RFC 8949 §4.2.1) for ledger entries (FORMAT.md §2).
+ * No SQLite: values arrive as codec_value, so the codec is tested on its own.
+ *
+ * Encoders write to buf (cap bytes) and return the encoded length. If the result is
+ * larger than cap, nothing usable was written: call again with a buffer that big
+ * (buf may be NULL to just measure). 0 means the input can't be encoded.
+ */
+#ifndef LEDGER_CODEC_H
+#define LEDGER_CODEC_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Unregistered CBOR tag for TEXT that is not valid UTF-8, kept as its bytes.
+ * TODO before format 1 is frozen: register a first-come-first-served tag with IANA. */
+#define CODEC_TAG_BYTES_TEXT 49645
+
+enum { CV_NULL, CV_INT, CV_REAL, CV_TEXT, CV_BLOB };
+
+typedef struct {
+    int type;
+    int64_t i;
+    double d;
+    const uint8_t *p; /* TEXT / BLOB bytes */
+    size_t n;
+} codec_value;
+
+/* 1 if s[0..n) is well-formed UTF-8 (no overlongs, surrogates or values > U+10FFFF). */
+int codec_utf8(const uint8_t *s, size_t n);
+
+/* 1 if a and b are the same SQLite value, type included (1 and 1.0 differ). */
+int codec_same(const codec_value *a, const codec_value *b);
+
+/* The payload P of a row change, as its own CBOR item: INSERT new_row, DELETE old_row,
+ * UPDATE [old_vals, new_vals] (changed columns only). In an erasable ledger its hash
+ * replaces it in the entry. For UPDATE, returns 0 if no column changed. */
+size_t codec_payload(int type, const codec_value *old_row, const codec_value *new_row, size_t ncols,
+                     uint8_t *buf, size_t cap);
+
+/* INSERT [1, tbl, key, P], UPDATE [2, tbl, key, mask, P] or DELETE [3, tbl, key, P].
+ * key holds the primary key values (for UPDATE, the old ones). If commit is not NULL
+ * (erasable ledger), P is written as that 32-byte hash. For UPDATE, returns 0 if no
+ * column changed. */
+size_t codec_row(int type, int64_t tbl, const codec_value *key, size_t nkey,
+                 const codec_value *old_row, const codec_value *new_row, size_t ncols,
+                 const uint8_t *commit, uint8_t *buf, size_t cap);
+
+/* A primary key as a CBOR array of its values: the key element of a row entry, and the
+ * key column of _ledger_rowidx. */
+size_t codec_key(const codec_value *key, size_t nkey, uint8_t *buf, size_t cap);
+
+/* TRACK [5, tbl, name, create_sql] and UNTRACK [6, tbl]. */
+size_t codec_track(int64_t tbl, const char *name, const char *create_sql, uint8_t *buf, size_t cap);
+size_t codec_untrack(int64_t tbl, uint8_t *buf, size_t cap);
+
+/* 1 if e[0..n) is one deterministic CBOR array using only what entries use: arrays,
+ * integers, shortest floats, definite strings, valid UTF-8 text, true/false/null,
+ * minimal positive bignums, and CODEC_TAG_BYTES_TEXT on byte strings. */
+int codec_canonical(const uint8_t *e, size_t n);
+
+#endif

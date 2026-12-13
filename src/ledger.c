@@ -32,10 +32,15 @@ LEDGER_API int sqlite3_ledger_init(sqlite3 *db, char **pzErrMsg, const sqlite3_a
 LEDGER_API int sqlite3_ledger_init(sqlite3 *db, char **pzErrMsg, const sqlite3_api_routines *pApi) {
     (void)pApi; /* unused when built with SQLITE_CORE */
     SQLITE_EXTENSION_INIT2(pApi);
-    if (!store_open(db)) {
+    ledger *L = store_open(db);
+    if (!L || proof_register(db, L) != SQLITE_OK || track_register(db, L) != SQLITE_OK) {
         *pzErrMsg = sqlite3_mprintf("ledger: out of memory, or function registration failed");
         return SQLITE_ERROR;
     }
+    /* REPLACE deletes fire DELETE triggers only with recursive triggers on. */
+    int rc = sqlite3_exec(db, "PRAGMA recursive_triggers = ON", NULL, NULL, pzErrMsg);
+    if (rc != SQLITE_OK)
+        return rc;
     return sqlite3_create_function(db, "ledger_version", 0,
                                    SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, NULL,
                                    ledger_version, NULL, NULL);

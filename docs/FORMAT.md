@@ -75,10 +75,45 @@ The draft's CBOR/COSE receipts can be built from these values later without chan
 
 ## 2. Entries
 
-Each `_ledger.entry` is one deterministic CBOR array whose first element is the entry type. The
-full list is owned by build step 2; until then
-[DESIGN.md](DESIGN.md#entry-format-deterministic-cbor) is the reference. The two entries storage
-writes itself are fixed here.
+Each `_ledger.entry` is one deterministic CBOR array (RFC 8949 §4.2.1) whose first element is
+the entry type. Readers reject anything else: `src/codec.c` decodes, re-encodes and compares the
+bytes. The types are listed in [DESIGN.md](DESIGN.md#entry-format-deterministic-cbor); the ones
+written so far are fixed here.
+
+### Values
+
+| SQLite | CBOR |
+|--------|------|
+| NULL | `f6` |
+| INTEGER | major type 0 or 1, shortest |
+| REAL | shortest float that keeps the exact value (`f9`, `fa` or `fb`) |
+| TEXT, valid UTF-8 | major type 3 |
+| TEXT, not valid UTF-8 | tag 49645 + byte string of its bytes (tag not yet registered with IANA) |
+| BLOB | major type 2 |
+
+### Row changes
+
+```
+INSERT  [1, tbl, key, P]          P = new_row
+UPDATE  [2, tbl, key, mask, P]    P = [old_vals, new_vals]   (changed columns only)
+DELETE  [3, tbl, key, P]          P = old_row
+```
+
+- `tbl` comes from the table's `TRACK` entry; `key` is the primary-key values in `PRIMARY KEY`
+  order (for UPDATE, the old values); rows hold the stored columns in table order (generated
+  columns are left out).
+- `mask` bit `i` = column `i` changed. An unsigned integer; beyond 64 bits, a positive bignum
+  (tag 2, no leading zero bytes).
+- Erasable ledgers: `P` is replaced by `h'<32 bytes>'` = `SHA-256(salt || cbor(P))`.
+
+Example, `INSERT INTO t VALUES (1, 'a')` with `tbl` 1: `84 01 01 81 01 82 01 61 61`.
+
+### TRACK, UNTRACK
+
+```
+TRACK    [5, tbl, name, create_sql]     create_sql as in sqlite_schema
+UNTRACK  [6, tbl]
+```
 
 ### INIT (seq 0)
 

@@ -32,7 +32,8 @@ INC := -Ivendor/sha-2 -Ivendor/qcbor/inc -Ivendor/qcbor/inc/qcbor -DQCBOR_DISABL
 LIB := build/ledger.$(EXT)
 TEST_LIB := build/ledger_test.$(EXT)
 FMT := $(SRC) $(wildcard src/*.h) $(wildcard test/*.c)
-TESTS := build/test_load build/test_sha256 build/test_cbor build/test_mmr build/test_sql build/test_store
+QCBOR_SRC := $(wildcard vendor/qcbor/src/*.c)
+TESTS := build/test_load build/test_sha256 build/test_cbor build/test_mmr build/test_codec build/test_sql build/test_store
 
 .PHONY: all test sanitize fuzz wasm wasm-test format format-check lint clean
 
@@ -55,6 +56,9 @@ build/test_sql: test/test_sql.c | build
 build/test_store: test/test_store.c src/mmr.c src/mmr.h vendor/sha-2/sha-256.c | build
 	$(CC) $(STD) $(WARN) $(CFLAGS) $(INC) $(SQLITE_CFLAGS) -o $@ $(filter %.c,$^) $(SQLITE_LIBS)
 
+build/test_codec: test/test_codec.c src/codec.c src/codec.h $(QCBOR_SRC) | build
+	$(CC) $(STD) $(WARN) $(CFLAGS) $(INC) -o $@ $(filter %.c,$^)
+
 build/test_load: test/test_load.c | build
 	$(CC) $(STD) $(WARN) $(CFLAGS) $(SQLITE_CFLAGS) -o $@ $< $(SQLITE_LIBS)
 
@@ -71,6 +75,7 @@ test: $(LIB) $(TEST_LIB) $(TESTS)
 	./build/test_sha256
 	./build/test_mmr
 	./build/test_cbor
+	./build/test_codec
 	./build/test_load build/ledger
 	./build/test_sql build/ledger_test test/sql/*.sql
 	./build/test_store build/ledger_test
@@ -82,13 +87,18 @@ sanitize:
 	$(MAKE) test CFLAGS="$(SAN)"
 	rm -rf build
 
-# libFuzzer target for the MMR verifiers. Needs clang with libFuzzer (not Apple clang).
+# libFuzzer targets for code that reads untrusted input: the MMR verifiers and the
+# entry codec. Each runs FUZZ_TIME seconds. Needs clang with libFuzzer (not Apple clang).
 FUZZ_TIME ?= 60
 build/fuzz_mmr: test/fuzz_mmr.c src/mmr.c src/mmr.h vendor/sha-2/sha-256.c | build
 	$(CC) $(STD) $(WARN) $(SAN) -fsanitize=fuzzer $(INC) -o $@ $(filter %.c,$^)
 
-fuzz: build/fuzz_mmr
+build/fuzz_codec: test/fuzz_codec.c src/codec.c src/codec.h $(QCBOR_SRC) | build
+	$(CC) $(STD) $(WARN) $(SAN) -fsanitize=fuzzer $(INC) -o $@ $(filter %.c,$^)
+
+fuzz: build/fuzz_mmr build/fuzz_codec
 	./build/fuzz_mmr -max_total_time=$(FUZZ_TIME)
+	./build/fuzz_codec -max_total_time=$(FUZZ_TIME)
 
 # Static wasm32 archive to link into a WebAssembly SQLite build (built with
 # SQLITE_CORE; register via sqlite3_auto_extension). Copies only the two SQLite
@@ -107,10 +117,12 @@ build/ledger-wasm32.a: $(SRC) $(VENDOR_SRC) $(HDR) | build
 # The SQLite-free tests, built for wasm32 and run under wasmtime: same results on a
 # 32-bit target.
 WASMTIME ?= wasmtime
-WASM_TESTS := build/wasm/test_sha256.wasm build/wasm/test_cbor.wasm build/wasm/test_mmr.wasm
+WASM_TESTS := build/wasm/test_sha256.wasm build/wasm/test_cbor.wasm build/wasm/test_mmr.wasm \
+              build/wasm/test_codec.wasm
 
 build/wasm/test_sha256.wasm: test/test_sha256.c vendor/sha-2/sha-256.c
 build/wasm/test_cbor.wasm: test/test_cbor.c $(wildcard vendor/qcbor/src/*.c)
+build/wasm/test_codec.wasm: test/test_codec.c src/codec.c src/codec.h $(QCBOR_SRC)
 build/wasm/test_mmr.wasm: test/test_mmr.c src/mmr.c vendor/sha-2/sha-256.c test/mmr_vectors.h src/mmr.h
 $(WASM_TESTS):
 	mkdir -p build/wasm

@@ -164,6 +164,17 @@ int mmr_verify_inclusion(uint64_t i, const uint8_t node[MMR_HASH], const uint8_t
     return 0;
 }
 
+int mmr_consistency_lens(uint64_t size_from, uint64_t size_to, size_t lens[MMR_MAX]) {
+    if (size_from > size_to || !mmr_complete(size_from) || !mmr_complete(size_to))
+        return -1;
+    uint64_t lfrom = mmr_leaf_count(size_from), lto = mmr_leaf_count(size_to);
+    int split = (int)bit_length(lfrom ^ lto) - 1, n = 0;
+    for (int h = 61; h >= 0; h--)
+        if ((lfrom >> (unsigned)h) & 1u)
+            lens[n++] = h > split ? 0 : (size_t)(split - h);
+    return n;
+}
+
 int mmr_consistent_roots(uint64_t size_from, uint64_t size_to, const uint8_t *acc_from,
                          size_t nfrom, const uint8_t *paths, const size_t *lens,
                          uint8_t roots[MMR_MAX * MMR_HASH], size_t *nright) {

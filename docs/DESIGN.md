@@ -62,6 +62,22 @@ SELECT ledger_init('{"erasable": true}');   -- optional; must come before the fi
 | FK `ON DELETE CASCADE` / `SET NULL` | Fire the child table's triggers (logged if the child table is tracked) |
 | `DELETE FROM t` (truncate) | SQLite skips its fast truncate path when triggers exist, so each row is logged |
 | Primary-key change | Logged as an UPDATE whose changed columns include the key; `key` holds the old key |
+| UPDATE that changes nothing | Not logged. "Changed" compares type too, so `1` → `1.0` is logged |
+| Rows already in a table when it is tracked | `ledger_track` logs an INSERT for each, after `TRACK`, so the log always describes whole tables |
+
+All of these are tested entry by entry in `test/sql/track.sql`.
+
+**How the triggers call the extension.** Each tracked table gets three `AFTER` triggers that call
+the internal `_ledger_append()` with every value positionally (INSERT: new key, new row; UPDATE:
+old key, new key, old row, new row; DELETE: old key, old row). No lookups happen per row. Limits:
+
+- SQLite caps function arguments (`SQLITE_MAX_FUNCTION_ARG`: 1000 since 3.48, 127 before), so a
+  table can have at most about (limit − 3) / 2 − key columns: ~60 columns on older SQLite.
+  `ledger_track` refuses wider tables. *Upgrade path:* split the call across several statements.
+- `_ledger_append` is not `SQLITE_INNOCUOUS` (it writes). With `PRAGMA trusted_schema = OFF`,
+  writes to tracked tables therefore fail instead of going unlogged.
+- Anyone can call `_ledger_append` directly and add a row entry that matches no real change;
+  `ledger_check()` (step 7) finds it, because replaying the log no longer gives the table.
 
 ### Transactions
 
@@ -123,7 +139,9 @@ ERASE    [9, tbl, key, reason]
 - `ts` is milliseconds since the Unix epoch, set by the writer, so it carries no more trust than
   the writer does.
 - `key` is an array of primary-key values. Rows are arrays in column order, without generated
-  columns. `mask` is an integer bitmask of the changed columns.
+  columns. `mask` has bit `i` set if column `i` changed. It is an unsigned integer, or for
+  tables wider than 64 columns, when needed, a positive bignum (tag 2), which is CBOR's own
+  deterministic form for larger integers.
 - Entry types 1–3 hold exactly what both replay (forward) and rewind (backward) need.
 - Readers ignore extra trailing elements in an entry they otherwise understand, so later versions
   can add fields.
@@ -133,9 +151,10 @@ Leaf and node hashes follow the draft exactly (MMR_SHA256, empty `ts-leaf-data`,
 
 ### Erasable mode
 
-With `erasable: true`, `P` in INSERT/UPDATE/DELETE is replaced by
-`tag(commit, SHA-256(salt || cbor(P)))`. The 16-byte salt comes from `sqlite3_randomness`, which
-also works on wasm. The salt and `cbor(P)` go in `_ledger_vault`.
+With `erasable: true`, `P` in INSERT/UPDATE/DELETE is replaced by the 32-byte byte string
+`SHA-256(salt || cbor(P))`. No tag is needed: `INIT` says the ledger is erasable. The 16-byte salt
+comes from `sqlite3_randomness`, which also works on wasm. The salt and `cbor(P)` go in
+`_ledger_vault`.
 
 - One hash per change, not per value: about 35 bytes in the entry plus the vault row.
 - `ledger_erase(tbl, key, reason)` deletes the vault rows of every change to that key and appends
@@ -218,11 +237,11 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 | 0b | ~~Read the draft~~ (-01); `docs/FORMAT.md`: tree section done, entry section to do | 0a | The format is fixed from here. ~~DDL from a SQL function~~ and ~~CBOR library~~ done |
 | 0c | ~~CI: ASan/UBSan, fuzz job, wasm tests~~; first real CI run still to do | — | |
 | 1 | MMR core `src/mmr.c` (no SQLite): append, peaks, proofs, verification | 0b | Done: WG known answers; every proof to 2⁸ leaves, pairs to 2⁷, sizes near 2¹⁰ |
-| 2 | Entry codec `src/codec.c`: all types, commitment form, canonical decode, JSON decoder | 0b | Alongside step 1. Round trips, same bytes native/wasm, decoder fuzz target |
+| 2 | Entry codec `src/codec.c`: all types, commitment form, canonical decode, JSON decoder | 0b | Done except decoding to JSON / SQL values, which comes with its first users (steps 7–9) |
 | 3 | Storage and `ledger_append`: `ledger_init`, tables, guard triggers, vault, `TXN` headers, hooks | 1, 2 | Done (`src/store.c`); test build adds `ledger_test_append` |
-| 4 | Tracking: `ledger_track`/`ledger_untrack`, row index | 3 | One test per case in "Capturing changes" |
+| 4 | Tracking: `ledger_track`/`ledger_untrack`, row index | 3 | Done (`src/track.c`); every case tested |
 | 5 | Schema logging: `ledger_exec`, authorizer, fallback detection | 4 | |
-| 6 | Proofs: ~~`ledger_size`, `ledger_peaks`~~, `ledger_prove`, `ledger_consistency`, `ledger_verify_*` | 1, 3 | Alongside 4–5 |
+| 6 | Proofs: `ledger_size`, `ledger_peaks`, `ledger_prove`, `ledger_consistency`, `ledger_verify_*` | 1, 3 | Done (`src/proof.c`) |
 | 7 | `ledger_check()` | 4–6 | One tamper test per check |
 | 8 | `ledger_rewind()` | 5, 7 | Forward → rewind → contents match, log only grew, check passes |
 | 9 | `ledger_changes`, `ledger_history` | 4 | Alongside 5–8 |

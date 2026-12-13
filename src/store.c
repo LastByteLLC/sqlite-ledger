@@ -69,20 +69,14 @@ static size_t encode_init(int erasable, int row_index, uint8_t *buf, size_t cap)
 
 /* ---- Reading tree nodes ---- */
 
-static void leaf_of(uint64_t seq, const void *entry, size_t len, uint8_t out[MMR_HASH]) {
+void ledger_leaf_value(uint64_t seq, const void *entry, size_t len, uint8_t out[MMR_HASH]) {
     uint8_t digest[MMR_HASH];
     calc_sha_256(digest, entry, len);
     mmr_leaf_value(mmr_leaf_index(seq), "", 0, digest, out);
 }
 
-/* Leaf values are recomputed from _ledger; interior nodes come from _ledger_mmr. */
-typedef struct {
-    sqlite3 *db;
-    sqlite3_stmt *entry, *node;
-} reader;
-
-static int read_node(void *ctx, uint64_t idx, uint8_t out[MMR_HASH]) {
-    reader *r = ctx;
+int ledger_read_node(void *ctx, uint64_t idx, uint8_t out[MMR_HASH]) {
+    ledger_reader *r = ctx;
     int leaf = mmr_index_height(idx) == 0;
     sqlite3_stmt **st = leaf ? &r->entry : &r->node;
     if (!*st && sqlite3_prepare_v2(r->db,
@@ -98,7 +92,7 @@ static int read_node(void *ctx, uint64_t idx, uint8_t out[MMR_HASH]) {
     const void *b = sqlite3_column_blob(*st, 0);
     int n = sqlite3_column_bytes(*st, 0);
     if (leaf)
-        leaf_of(key, b, (size_t)n, out);
+        ledger_leaf_value(key, b, (size_t)n, out);
     else if (n == MMR_HASH)
         memcpy(out, b, MMR_HASH);
     else
@@ -106,7 +100,7 @@ static int read_node(void *ctx, uint64_t idx, uint8_t out[MMR_HASH]) {
     return 0;
 }
 
-static void reader_close(reader *r) {
+void ledger_reader_close(ledger_reader *r) {
     sqlite3_finalize(r->entry);
     sqlite3_finalize(r->node);
 }
@@ -133,10 +127,10 @@ static int append_one(ledger *L, sqlite3_int64 seq, const uint8_t *entry, size_t
         return fail(err, SQLITE_TOOBIG, "entry is empty or too large");
     uint64_t size = mmr_size((uint64_t)seq);
     uint8_t f[MMR_HASH], out[MMR_MAX * MMR_HASH];
-    leaf_of((uint64_t)seq, entry, len, f);
-    reader r = {L->db, NULL, NULL};
-    int n = mmr_append(size, f, read_node, &r, out);
-    reader_close(&r);
+    ledger_leaf_value((uint64_t)seq, entry, len, f);
+    ledger_reader r = {L->db, NULL, NULL};
+    int n = mmr_append(size, f, ledger_read_node, &r, out);
+    ledger_reader_close(&r);
     if (n < 0)
         return fail(err, SQLITE_CORRUPT, "a tree node is missing or malformed; run ledger_check()");
 
@@ -164,7 +158,7 @@ int ledger_leaves(ledger *L, sqlite3_int64 *leaves, char **err) {
     return rc == SQLITE_ROW ? SQLITE_OK : fail(err, rc, sqlite3_errmsg(L->db));
 }
 
-int ledger_append(ledger *L, const uint8_t *entry, size_t len, char **err) {
+int ledger_append(ledger *L, const uint8_t *entry, size_t len, sqlite3_int64 *seq, char **err) {
     /* SQLite can't chain hooks, so the ledger owns both (DESIGN.md, decision U). */
     void *c = sqlite3_commit_hook(L->db, on_commit, L);
     void *r = sqlite3_rollback_hook(L->db, on_rollback, L);
@@ -187,7 +181,47 @@ int ledger_append(ledger *L, const uint8_t *entry, size_t len, char **err) {
         L->txn_open = 1;
         L->txn_seq = leaves++;
     }
+    if (seq)
+        *seq = leaves;
     return append_one(L, leaves, entry, len, err);
+}
+
+int ledger_config(ledger *L, char **err) {
+    if (L->cfg_loaded)
+        return SQLITE_OK;
+    sqlite3_stmt *st;
+    if (sqlite3_prepare_v2(L->db,
+                           "SELECT (SELECT value FROM _ledger_meta WHERE key = 'erasable'), "
+                           "(SELECT value FROM _ledger_meta WHERE key = 'row_index')",
+                           -1, &st, NULL) != SQLITE_OK)
+        return fail(err, SQLITE_ERROR, "not initialized; call ledger_init() or ledger_track()");
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        L->erasable = sqlite3_column_int(st, 0);
+        L->row_index = sqlite3_column_int(st, 1);
+        L->cfg_loaded = 1;
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_ROW ? SQLITE_OK : fail(err, rc, sqlite3_errmsg(L->db));
+}
+
+int ledger_write(ledger *L, const char *sql, int nargs, const sqlite3_int64 *ints,
+                 const void *const *blobs, const size_t *lens) {
+    sqlite3_stmt *st;
+    int rc = sqlite3_prepare_v2(L->db, sql, -1, &st, NULL);
+    if (rc != SQLITE_OK)
+        return rc;
+    for (int k = 0; k < nargs; k++) {
+        if (blobs && blobs[k])
+            sqlite3_bind_blob64(st, k + 1, blobs[k], lens[k], SQLITE_STATIC);
+        else
+            sqlite3_bind_int64(st, k + 1, ints[k]);
+    }
+    L->writing++;
+    rc = sqlite3_step(st);
+    L->writing--;
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? SQLITE_OK : rc;
 }
 
 /* ---- ledger_init ---- */
@@ -265,6 +299,8 @@ static int create_tables(ledger *L, int erasable, int row_index, char **err) {
     } T[] = {
         {"_ledger_meta", "(key TEXT PRIMARY KEY, value) WITHOUT ROWID", 0},
         {"_ledger", "(seq INTEGER PRIMARY KEY, entry BLOB NOT NULL)", 1},
+        {"_ledger_tables", "(tbl INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL)",
+         0},
         {"_ledger_mmr", "(idx INTEGER PRIMARY KEY, hash BLOB NOT NULL)", 1},
         {"_ledger_vault", "(seq INTEGER PRIMARY KEY, salt BLOB NOT NULL, payload BLOB NOT NULL)",
          0},
@@ -275,7 +311,7 @@ static int create_tables(ledger *L, int erasable, int row_index, char **err) {
     };
     int rc = SQLITE_OK;
     for (size_t k = 0; rc == SQLITE_OK && k < sizeof T / sizeof *T; k++) {
-        if ((k == 3 && !erasable) || (k == 4 && !row_index))
+        if ((k == 4 && !erasable) || (k == 5 && !row_index))
             continue;
         char *guards = guard_sql(T[k].name, T[k].append_only);
         char *sql = sqlite3_mprintf("CREATE TABLE %s%s;%s", T[k].name, T[k].cols, guards);
@@ -337,7 +373,7 @@ int ledger_init_db(ledger *L, const char *json, char **err) {
 
 /* ---- SQL functions ---- */
 
-static void result_err(sqlite3_context *ctx, int rc, char *err) {
+void ledger_result_error(sqlite3_context *ctx, int rc, char *err) {
     sqlite3_result_error(ctx, err ? err : "ledger: error", -1);
     sqlite3_result_error_code(ctx, rc);
     sqlite3_free(err);
@@ -353,20 +389,20 @@ static void fn_init(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     ledger *L = sqlite3_user_data(ctx);
     const char *json = "{}";
     if (argc > 1) {
-        result_err(ctx, SQLITE_MISUSE,
-                   sqlite3_mprintf("ledger: ledger_init takes 0 or 1 arguments"));
+        ledger_result_error(ctx, SQLITE_MISUSE,
+                            sqlite3_mprintf("ledger: ledger_init takes 0 or 1 arguments"));
         return;
     }
     if (argc == 1)
         json = (const char *)sqlite3_value_text(argv[0]);
     if (!json) {
-        result_err(ctx, SQLITE_MISUSE, sqlite3_mprintf("ledger: configuration is NULL"));
+        ledger_result_error(ctx, SQLITE_MISUSE, sqlite3_mprintf("ledger: configuration is NULL"));
         return;
     }
     char *err = NULL;
     int rc = ledger_init_db(L, json, &err);
     if (rc != SQLITE_OK) {
-        result_err(ctx, rc, err);
+        ledger_result_error(ctx, rc, err);
         return;
     }
     sqlite3_result_int(ctx, 1);
@@ -379,7 +415,7 @@ static void fn_size(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     char *err = NULL;
     int rc = ledger_leaves(sqlite3_user_data(ctx), &leaves, &err);
     if (rc != SQLITE_OK) {
-        result_err(ctx, rc, err);
+        ledger_result_error(ctx, rc, err);
         return;
     }
     sqlite3_result_int64(ctx, leaves);
@@ -392,30 +428,30 @@ static void fn_peaks(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     char *err = NULL;
     int rc = ledger_leaves(L, &cur, &err);
     if (rc != SQLITE_OK) {
-        result_err(ctx, rc, err);
+        ledger_result_error(ctx, rc, err);
         return;
     }
     if (argc > 1) {
-        result_err(ctx, SQLITE_MISUSE,
-                   sqlite3_mprintf("ledger: ledger_peaks takes 0 or 1 arguments"));
+        ledger_result_error(ctx, SQLITE_MISUSE,
+                            sqlite3_mprintf("ledger: ledger_peaks takes 0 or 1 arguments"));
         return;
     }
     leaves = argc ? sqlite3_value_int64(argv[0]) : cur;
     if (leaves < 0 || leaves > cur || (argc && sqlite3_value_type(argv[0]) != SQLITE_INTEGER)) {
-        result_err(ctx, SQLITE_RANGE,
-                   sqlite3_mprintf("ledger: size must be an integer from 0 to %lld", cur));
+        ledger_result_error(ctx, SQLITE_RANGE,
+                            sqlite3_mprintf("ledger: size must be an integer from 0 to %lld", cur));
         return;
     }
     uint64_t p[MMR_MAX];
     uint8_t acc[MMR_MAX * MMR_HASH];
     int n = mmr_peaks(mmr_size((uint64_t)leaves), p);
-    reader r = {L->db, NULL, NULL};
+    ledger_reader r = {L->db, NULL, NULL};
     for (int k = 0; rc == SQLITE_OK && k < n; k++)
-        if (read_node(&r, p[k], acc + (size_t)k * MMR_HASH))
+        if (ledger_read_node(&r, p[k], acc + (size_t)k * MMR_HASH))
             rc = SQLITE_CORRUPT;
-    reader_close(&r);
+    ledger_reader_close(&r);
     if (rc != SQLITE_OK) {
-        result_err(
+        ledger_result_error(
             ctx, rc,
             sqlite3_mprintf("ledger: a tree node is missing or malformed; run ledger_check()"));
         return;
@@ -429,9 +465,9 @@ static void fn_test_append(sqlite3_context *ctx, int argc, sqlite3_value **argv)
     (void)argc;
     char *err = NULL;
     int rc = ledger_append(sqlite3_user_data(ctx), sqlite3_value_blob(argv[0]),
-                           (size_t)sqlite3_value_bytes(argv[0]), &err);
+                           (size_t)sqlite3_value_bytes(argv[0]), NULL, &err);
     if (rc != SQLITE_OK) {
-        result_err(ctx, rc, err);
+        ledger_result_error(ctx, rc, err);
         return;
     }
     sqlite3_result_int(ctx, 1);

@@ -63,6 +63,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "load: %s\n", err);
         return 1;
     }
+    /* Keeps the library loaded while later connections open and close (reloading it
+     * trips ASan's odr check). */
+    sqlite3 *keep;
+    CHECK(sqlite3_open(":memory:", &keep) == SQLITE_OK);
+    sqlite3_db_config(keep, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
+    CHECK(sqlite3_load_extension(keep, argv[1], "sqlite3_ledger_init", NULL) == SQLITE_OK);
     exec(db, "SELECT ledger_init()");
 
     /* Transactions of 1..8 entries; every fifth is rolled back. */
@@ -146,6 +152,51 @@ int main(int argc, char **argv) {
     sqlite3_free(err);
 
     CHECK(sqlite3_close(db) == SQLITE_OK);
+
+    /* Fail closed: without the extension, tracked tables and the ledger can't be written. */
+    const char *path = "build/test_store.db";
+    remove(path);
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
+    sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
+    CHECK(sqlite3_load_extension(db, argv[1], "sqlite3_ledger_init", NULL) == SQLITE_OK);
+    exec(db, "SELECT ledger_init('{\"erasable\": true}');"
+             "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
+             "SELECT ledger_track('t');"
+             "INSERT INTO t VALUES (1, 'secret')");
+    /* Erasable: the entry ends with SHA-256(salt || payload) of its vault row. */
+    CHECK(sqlite3_prepare_v2(db,
+                             "SELECT entry, salt, payload FROM _ledger JOIN _ledger_vault "
+                             "USING (seq)",
+                             -1, &st, NULL) == SQLITE_OK);
+    int vault_rows = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const uint8_t *e = sqlite3_column_blob(st, 0);
+        int en = sqlite3_column_bytes(st, 0), pn = sqlite3_column_bytes(st, 2);
+        uint8_t pre[256], h[MMR_HASH];
+        CHECK(sqlite3_column_bytes(st, 1) == 16 && pn > 0 && pn <= 240 && en > 34);
+        memcpy(pre, sqlite3_column_blob(st, 1), 16);
+        memcpy(pre + 16, sqlite3_column_blob(st, 2), (size_t)pn);
+        calc_sha_256(h, pre, 16 + (size_t)pn);
+        CHECK(e[en - 34] == 0x58 && e[en - 33] == 0x20 && !memcmp(e + en - 32, h, MMR_HASH));
+        vault_rows++;
+    }
+    sqlite3_finalize(st);
+    CHECK(vault_rows == 1);
+    CHECK(sqlite3_close(db) == SQLITE_OK);
+
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK); /* no extension */
+    CHECK(sqlite3_exec(db, "INSERT INTO t VALUES (2, 'x')", NULL, NULL, &err) != SQLITE_OK);
+    CHECK(err && strstr(err, "no such function: _ledger_append"));
+    sqlite3_free(err);
+    CHECK(sqlite3_exec(db, "INSERT INTO _ledger VALUES (99, x'00')", NULL, NULL, &err) !=
+          SQLITE_OK);
+    CHECK(err && strstr(err, "no such function: _ledger_writing"));
+    sqlite3_free(err);
+    CHECK(one(db, "SELECT count(*) FROM t") == 1); /* reads still work */
+    CHECK(sqlite3_close(db) == SQLITE_OK);
+    remove(path);
+    sqlite3_close(keep);
+
     printf("ok - storage: %llu entries in %d transactions match an independent rebuild\n",
            (unsigned long long)leaves, txns);
     return 0;

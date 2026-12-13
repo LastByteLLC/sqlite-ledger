@@ -184,6 +184,10 @@ static void consistency_pair(uint64_t a, uint64_t b) {
     size_t lens[MMR_MAX];
     int na = accumulator(a, acc_a), nb = accumulator(b, acc_b);
     int np = consistency_paths(a, b, paths, lens);
+    size_t want[MMR_MAX];
+    CHECK(mmr_consistency_lens(a, b, want) == na);
+    for (int k = 0; k < na; k++)
+        CHECK(want[k] == lens[k]);
     CHECK(mmr_verify_consistency(a, b, acc_a, (size_t)na, acc_b, (size_t)nb, paths, lens));
     if (na == 0) /* the empty tree is consistent with any accumulator */
         return;

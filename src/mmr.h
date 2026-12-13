@@ -57,6 +57,12 @@ int mmr_included_root(uint64_t i, const uint8_t node[MMR_HASH], const uint8_t *p
 int mmr_verify_inclusion(uint64_t i, const uint8_t node[MMR_HASH], const uint8_t *path, size_t n,
                          const uint8_t *acc, size_t nacc);
 
+/* Path lengths of a consistency proof from MMR(size_from) to MMR(size_to): one per
+ * peak of size_from, in accumulator order. They follow from the sizes alone, so a proof
+ * can be sent as its hashes end to end. Returns the number of peaks, or -1 if a size is
+ * not complete or size_from > size_to. */
+int mmr_consistency_lens(uint64_t size_from, uint64_t size_to, size_t lens[MMR_MAX]);
+
 /* Draft §8.1.1. acc_from holds the peaks of MMR(size_from); paths holds one inclusion
  * path per origin peak (lens[k] hashes each), end to end. Writes the proven peaks of
  * MMR(size_to) to roots and the number of right peaks still needed to *nright.

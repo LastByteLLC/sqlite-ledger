@@ -1,0 +1,348 @@
+/*
+ * Entry codec; see codec.h and FORMAT.md §2.
+ */
+#include "codec.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "qcbor/qcbor_decode.h"
+#include "qcbor/qcbor_encode.h"
+
+int codec_utf8(const uint8_t *s, size_t n) {
+    for (size_t i = 0; i < n;) {
+        uint8_t c = s[i];
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        size_t len;
+        uint32_t cp, min;
+        if ((c & 0xE0u) == 0xC0u) {
+            len = 2, cp = c & 0x1Fu, min = 0x80;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            len = 3, cp = c & 0x0Fu, min = 0x800;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            len = 4, cp = c & 0x07u, min = 0x10000;
+        } else {
+            return 0;
+        }
+        if (n - i < len)
+            return 0;
+        for (size_t k = 1; k < len; k++) {
+            if ((s[i + k] & 0xC0u) != 0x80u)
+                return 0;
+            cp = (cp << 6u) | (s[i + k] & 0x3Fu);
+        }
+        if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+            return 0;
+        i += len;
+    }
+    return 1;
+}
+
+static uint64_t bits(double d) {
+    uint64_t u;
+    memcpy(&u, &d, sizeof u);
+    return u;
+}
+
+int codec_same(const codec_value *a, const codec_value *b) {
+    if (a->type != b->type)
+        return 0;
+    switch (a->type) {
+    case CV_INT:
+        return a->i == b->i;
+    case CV_REAL:
+        return bits(a->d) == bits(b->d); /* exact: 0.0 and -0.0 differ */
+    case CV_TEXT:
+    case CV_BLOB:
+        return a->n == b->n && (a->n == 0 || memcmp(a->p, b->p, a->n) == 0);
+    default:
+        return 1;
+    }
+}
+
+static UsefulBufC ubc(const uint8_t *p, size_t n) {
+    return (UsefulBufC){p ? p : (const uint8_t *)"", n};
+}
+
+static void add_text(QCBOREncodeContext *e, const uint8_t *p, size_t n) {
+    if (codec_utf8(p, n)) {
+        QCBOREncode_AddText(e, ubc(p, n));
+    } else {
+        QCBOREncode_AddTag(e, CODEC_TAG_BYTES_TEXT);
+        QCBOREncode_AddBytes(e, ubc(p, n));
+    }
+}
+
+static void add_value(QCBOREncodeContext *e, const codec_value *v) {
+    switch (v->type) {
+    case CV_INT:
+        QCBOREncode_AddInt64(e, v->i);
+        break;
+    case CV_REAL:
+        QCBOREncode_AddDouble(e, v->d); /* shortest exact form: f16, f32 or f64 */
+        break;
+    case CV_TEXT:
+        add_text(e, v->p, v->n);
+        break;
+    case CV_BLOB:
+        QCBOREncode_AddBytes(e, ubc(v->p, v->n));
+        break;
+    default:
+        QCBOREncode_AddNULL(e);
+    }
+}
+
+/* Everything an encoder needs, so one emit function per shape can run twice: once to
+ * measure, once to write. */
+typedef struct {
+    int type;
+    int64_t tbl;
+    const codec_value *key, *old_row, *new_row;
+    size_t nkey, ncols;
+    const uint8_t *commit;
+    const uint8_t *mask; /* UPDATE: big-endian bitmap, leading zeros stripped */
+    size_t mask_len;
+    const char *name, *sql;
+} args;
+
+typedef void (*emit_fn)(QCBOREncodeContext *, const args *);
+
+static size_t encode(emit_fn f, const args *a, uint8_t *buf, size_t cap) {
+    QCBOREncodeContext e;
+    size_t n;
+    QCBOREncode_Init(&e, SizeCalculateUsefulBuf);
+    f(&e, a);
+    if (QCBOREncode_FinishGetSize(&e, &n) != QCBOR_SUCCESS)
+        return 0;
+    if (!buf || n > cap)
+        return n;
+    QCBOREncode_Init(&e, (UsefulBuf){buf, cap});
+    f(&e, a);
+    return QCBOREncode_FinishGetSize(&e, &n) == QCBOR_SUCCESS ? n : 0;
+}
+
+static int changed(const args *a, size_t i) {
+    return (int)(((unsigned)a->mask[a->mask_len - 1 - i / 8] >> (i % 8)) & 1u);
+}
+
+static void add_vals(QCBOREncodeContext *e, const args *a, const codec_value *row,
+                     int only_changed) {
+    QCBOREncode_OpenArray(e);
+    for (size_t i = 0; i < a->ncols; i++)
+        if (!only_changed || (i / 8 < a->mask_len && changed(a, i)))
+            add_value(e, &row[i]);
+    QCBOREncode_CloseArray(e);
+}
+
+static void emit_payload(QCBOREncodeContext *e, const args *a) {
+    if (a->type == 2) {
+        QCBOREncode_OpenArray(e);
+        add_vals(e, a, a->old_row, 1);
+        add_vals(e, a, a->new_row, 1);
+        QCBOREncode_CloseArray(e);
+    } else {
+        add_vals(e, a, a->type == 1 ? a->new_row : a->old_row, 0);
+    }
+}
+
+static void emit_key(QCBOREncodeContext *e, const args *a);
+
+static void emit_row(QCBOREncodeContext *e, const args *a) {
+    QCBOREncode_OpenArray(e);
+    QCBOREncode_AddUInt64(e, (uint64_t)a->type);
+    QCBOREncode_AddInt64(e, a->tbl);
+    emit_key(e, a);
+    if (a->type == 2) {
+        if (a->mask_len <= 8) {
+            uint64_t m = 0;
+            for (size_t i = 0; i < a->mask_len; i++)
+                m = (m << 8u) | a->mask[i];
+            QCBOREncode_AddUInt64(e, m);
+        } else {
+            QCBOREncode_AddPositiveBignum(e, ubc(a->mask, a->mask_len));
+        }
+    }
+    if (a->commit)
+        QCBOREncode_AddBytes(e, ubc(a->commit, 32));
+    else
+        emit_payload(e, a);
+    QCBOREncode_CloseArray(e);
+}
+
+/* Fills a->mask for UPDATE. Returns 0 if nothing changed, -1 if out of memory. */
+static int make_mask(args *a, uint8_t **owned) {
+    *owned = NULL;
+    if (a->type != 2)
+        return 1;
+    size_t nbytes = (a->ncols + 7) / 8;
+    uint8_t *m = calloc(nbytes ? nbytes : 1, 1);
+    if (!m)
+        return -1;
+    for (size_t i = 0; i < a->ncols; i++)
+        if (!codec_same(&a->old_row[i], &a->new_row[i]))
+            m[nbytes - 1 - i / 8] |= (uint8_t)(1u << (i % 8));
+    size_t skip = 0;
+    while (skip < nbytes && m[skip] == 0)
+        skip++;
+    *owned = m;
+    a->mask = m + skip;
+    a->mask_len = nbytes - skip;
+    return a->mask_len != 0;
+}
+
+size_t codec_payload(int type, const codec_value *old_row, const codec_value *new_row, size_t ncols,
+                     uint8_t *buf, size_t cap) {
+    args a = {.type = type, .old_row = old_row, .new_row = new_row, .ncols = ncols};
+    uint8_t *m;
+    size_t n = make_mask(&a, &m) > 0 ? encode(emit_payload, &a, buf, cap) : 0;
+    free(m);
+    return n;
+}
+
+size_t codec_row(int type, int64_t tbl, const codec_value *key, size_t nkey,
+                 const codec_value *old_row, const codec_value *new_row, size_t ncols,
+                 const uint8_t *commit, uint8_t *buf, size_t cap) {
+    if (type < 1 || type > 3)
+        return 0;
+    args a = {.type = type,
+              .tbl = tbl,
+              .key = key,
+              .nkey = nkey,
+              .old_row = old_row,
+              .new_row = new_row,
+              .ncols = ncols,
+              .commit = commit};
+    uint8_t *m;
+    size_t n = make_mask(&a, &m) > 0 ? encode(emit_row, &a, buf, cap) : 0;
+    free(m);
+    return n;
+}
+
+static void emit_key(QCBOREncodeContext *e, const args *a) {
+    QCBOREncode_OpenArray(e);
+    for (size_t i = 0; i < a->nkey; i++)
+        add_value(e, &a->key[i]);
+    QCBOREncode_CloseArray(e);
+}
+
+size_t codec_key(const codec_value *key, size_t nkey, uint8_t *buf, size_t cap) {
+    args a = {.key = key, .nkey = nkey};
+    return encode(emit_key, &a, buf, cap);
+}
+
+static void emit_track(QCBOREncodeContext *e, const args *a) {
+    QCBOREncode_OpenArray(e);
+    QCBOREncode_AddUInt64(e, a->name ? 5 : 6);
+    QCBOREncode_AddInt64(e, a->tbl);
+    if (a->name) {
+        add_text(e, (const uint8_t *)a->name, strlen(a->name));
+        add_text(e, (const uint8_t *)a->sql, strlen(a->sql));
+    }
+    QCBOREncode_CloseArray(e);
+}
+
+size_t codec_track(int64_t tbl, const char *name, const char *create_sql, uint8_t *buf,
+                   size_t cap) {
+    args a = {.tbl = tbl, .name = name, .sql = create_sql};
+    return name && create_sql ? encode(emit_track, &a, buf, cap) : 0;
+}
+
+size_t codec_untrack(int64_t tbl, uint8_t *buf, size_t cap) {
+    args a = {.tbl = tbl};
+    return encode(emit_track, &a, buf, cap);
+}
+
+/* ---- Canonical check: decode, re-encode, compare ---- */
+
+static int reencode(QCBORDecodeContext *d, QCBOREncodeContext *e) {
+    QCBORItem it;
+    int items = 0;
+    for (;;) {
+        QCBORError err = QCBORDecode_GetNext(d, &it);
+        if (err == QCBOR_ERR_NO_MORE_ITEMS)
+            return items > 0;
+        if (err != QCBOR_SUCCESS)
+            return 0;
+        /* One top-level item, and it must be an array. */
+        if (it.uNestingLevel == 0 && (items > 0 || it.uDataType != QCBOR_TYPE_ARRAY))
+            return 0;
+        items++;
+
+        uint64_t tag = QCBORDecode_GetNthTag(d, &it, 0);
+        if (tag != CBOR_TAG_INVALID64) {
+            if (tag != CODEC_TAG_BYTES_TEXT || it.uDataType != QCBOR_TYPE_BYTE_STRING ||
+                QCBORDecode_GetNthTag(d, &it, 1) != CBOR_TAG_INVALID64 ||
+                codec_utf8(it.val.string.ptr, it.val.string.len))
+                return 0;
+            QCBOREncode_AddTag(e, tag);
+        }
+        int opened = 0;
+        switch (it.uDataType) {
+        case QCBOR_TYPE_ARRAY:
+            if (it.val.uCount == QCBOR_COUNT_INDICATES_INDEFINITE_LENGTH)
+                return 0;
+            QCBOREncode_OpenArray(e);
+            if (it.val.uCount == 0)
+                QCBOREncode_CloseArray(e);
+            opened = it.val.uCount > 0;
+            break;
+        case QCBOR_TYPE_INT64:
+            QCBOREncode_AddInt64(e, it.val.int64);
+            break;
+        case QCBOR_TYPE_UINT64:
+            QCBOREncode_AddUInt64(e, it.val.uint64);
+            break;
+        case QCBOR_TYPE_DOUBLE:
+            QCBOREncode_AddDouble(e, it.val.dfnum);
+            break;
+        case QCBOR_TYPE_FLOAT:
+            QCBOREncode_AddDouble(e, (double)it.val.fnum);
+            break;
+        case QCBOR_TYPE_TEXT_STRING:
+            if (!codec_utf8(it.val.string.ptr, it.val.string.len))
+                return 0;
+            QCBOREncode_AddText(e, it.val.string);
+            break;
+        case QCBOR_TYPE_BYTE_STRING:
+            QCBOREncode_AddBytes(e, it.val.string);
+            break;
+        case QCBOR_TYPE_POSBIGNUM: /* only above 2^64 - 1, no leading zero */
+            if (it.val.bigNum.len < 9 || ((const uint8_t *)it.val.bigNum.ptr)[0] == 0)
+                return 0;
+            QCBOREncode_AddPositiveBignum(e, it.val.bigNum);
+            break;
+        case QCBOR_TYPE_TRUE:
+        case QCBOR_TYPE_FALSE:
+            QCBOREncode_AddBool(e, it.uDataType == QCBOR_TYPE_TRUE);
+            break;
+        case QCBOR_TYPE_NULL:
+            QCBOREncode_AddNULL(e);
+            break;
+        default: /* maps, other simple values, other tags, ... */
+            return 0;
+        }
+        for (int depth = it.uNestingLevel + opened; depth > it.uNextNestLevel; depth--)
+            QCBOREncode_CloseArray(e);
+    }
+}
+
+int codec_canonical(const uint8_t *e, size_t n) {
+    if (n == 0)
+        return 0;
+    uint8_t *out = malloc(n);
+    if (!out)
+        return 0;
+    QCBORDecodeContext d;
+    QCBOREncodeContext enc;
+    UsefulBufC got;
+    QCBORDecode_Init(&d, (UsefulBufC){e, n}, QCBOR_DECODE_MODE_NORMAL);
+    QCBOREncode_Init(&enc, (UsefulBuf){out, n});
+    int ok = reencode(&d, &enc) && QCBORDecode_Finish(&d) == QCBOR_SUCCESS &&
+             QCBOREncode_Finish(&enc, &got) == QCBOR_SUCCESS && got.len == n &&
+             memcmp(got.ptr, e, n) == 0;
+    free(out);
+    return ok;
+}
