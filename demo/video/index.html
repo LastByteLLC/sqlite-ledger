@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <style>
+      :root {
+        --ground: #f4f1ea; --panel: #ffffff; --ink: #0b3c49; --muted: #47666f;
+        --teal: #19c3b1; --teal-deep: #007a6e; --blue: #0b6fb3; --red: #d9361a; --line: #0b3c49;
+        --mono: "IBM Plex Mono", monospace;
+        --sans: "Outfit", sans-serif;
+      }
+      * { margin: 0; padding: 0; box-sizing: border-box; font-weight: 400; }
+      html, body { width: 1920px; height: 1080px; overflow: hidden; background: var(--ground); }
+      #root { position: relative; width: 1920px; height: 1080px; font-family: var(--sans); color: var(--ink); }
+      .clip { position: absolute; inset: 0; }
+      .caption { top: auto; bottom: 58px; height: 96px; text-align: center; font-size: 48px; letter-spacing: -0.01em; }
+      .kicker { position: absolute; left: 110px; top: 70px; font: 30px var(--mono); color: var(--teal-deep); letter-spacing: 0.06em; text-transform: uppercase; }
+      .char { position: absolute; }
+      .sprite { background-repeat: no-repeat; }
+      .card { position: absolute; background: var(--panel); border: 3px solid var(--line); border-radius: 22px; }
+
+      /* act 1: today */
+      #mail { left: 760px; top: 170px; width: 1040px; padding: 34px 40px; }
+      #mail .hd { font: 28px var(--mono); color: var(--muted); line-height: 1.6; }
+      #mail .hd b { color: var(--ink); }
+      #att { display: inline-block; margin-top: 16px; padding: 8px 18px; background: var(--ink); color: #fff; border-radius: 10px; font: 28px var(--mono); }
+      #sheet { margin-top: 24px; width: 100%; border-collapse: collapse; font: 30px var(--mono); }
+      #sheet th { text-align: left; font-size: 28px; color: var(--muted); padding: 10px 14px; border-bottom: 3px solid var(--line); }
+      #sheet td { padding: 12px 14px; border-bottom: 2px solid #d5dcd9; }
+      #sheet .pt { position: relative; }
+      #leak { position: absolute; left: 798px; top: 432px; width: 276px; height: 236px; border: 5px solid var(--red); border-radius: 12px; opacity: 0; }
+      #leakTag { position: absolute; left: 800px; top: 112px; padding: 6px 16px; background: var(--red); color: #fff; font: 28px var(--mono); border-radius: 8px; opacity: 0; }
+      .flip { position: relative; display: inline-block; width: 70px; height: 38px; }
+      .flip span { position: absolute; left: 0; top: 0; }
+      #edit { position: absolute; left: -16px; top: -10px; width: 96px; height: 58px; border: 5px solid var(--red); border-radius: 10px; opacity: 0; }
+
+      /* act 2 and 3: ledger */
+      #codeA { left: 110px; top: 140px; padding: 22px 34px; background: var(--ink); border-color: var(--ink); color: #b8fff5; font: 36px var(--mono); }
+      #typedA { display: inline-block; overflow: hidden; white-space: nowrap; vertical-align: bottom; }
+      #tree { position: absolute; left: 0; top: 0; }
+      .node rect { fill: var(--teal); stroke: var(--ink); stroke-width: 3; }
+      .node text { font: 24px var(--mono); fill: var(--ink); text-anchor: middle; dominant-baseline: central; }
+      .node.new rect { fill: var(--blue); }
+      .node.new text { fill: #fff; }
+      .edge { stroke: var(--ink); stroke-width: 3; }
+      .lbl { font: 24px var(--mono); fill: var(--muted); text-anchor: middle; }
+      #hospB { left: 1450px; top: 250px; width: 410px; height: 500px; padding: 28px; opacity: 0; }
+      #hospB h3 { font: 30px var(--mono); color: var(--teal-deep); letter-spacing: 0.06em; text-transform: uppercase; }
+      #hospB .row { margin-top: 16px; font: 28px var(--mono); color: var(--muted); }
+      #hospB .row span { color: var(--ink); }
+      #kept { margin-top: 12px; padding: 12px; text-align: center; border-radius: 10px; border: 3px solid var(--ink); background: var(--teal); color: var(--ink); font: 32px var(--mono); }
+      #call { margin-top: 22px; font: 23px/1.3 var(--mono); color: var(--muted); opacity: 0; }
+      #verdict { position: relative; margin-top: 16px; height: 130px; font: 32px/1.3 var(--mono); white-space: nowrap; }
+      #verdict span { position: absolute; left: 0; right: 0; top: 0; opacity: 0; }
+
+      /* act 3 cut-ins */
+      #need { left: 800px; top: 250px; width: 900px; padding: 50px 56px; }
+      #need h3 { font: 30px var(--mono); color: var(--teal-deep); letter-spacing: 0.06em; text-transform: uppercase; }
+      #need .count { margin-top: 22px; font: 160px var(--mono); letter-spacing: -0.04em; }
+      #need .count small { font-size: 60px; color: var(--muted); }
+      #need p { margin-top: 12px; font-size: 38px; color: var(--red); }
+      #clock { position: absolute; left: 800px; top: 190px; font: 30px var(--mono); color: var(--muted); }
+      #term { left: 800px; top: 250px; width: 1040px; padding: 36px 40px; background: var(--ink); border-color: var(--ink); font: 26px/1.9 var(--mono); color: #eafffb; }
+      #term .p { color: #8fb6bd; }
+      #term .d { color: #5ff0dc; }
+      .tline { display: block; overflow: hidden; white-space: nowrap; }
+
+      /* caught */
+      #caughtText { position: absolute; left: 800px; top: 290px; width: 1000px; }
+      #caughtText h2 { font-size: 170px; letter-spacing: -0.03em; color: var(--red); }
+      #caughtText p { margin-top: 20px; font-size: 46px; line-height: 1.4; }
+      #caughtText code { font-family: var(--mono); color: var(--teal-deep); }
+
+      /* find and undo */
+      .plan { width: 800px; height: 430px; top: 230px; padding: 40px 44px; }
+      .plan .fn { font: 40px var(--mono); color: var(--teal-deep); }
+      .plan p { margin-top: 18px; font-size: 36px; line-height: 1.35; }
+      #planA { left: 130px; } #planB { left: 990px; }
+      #found { margin-top: 26px; font: 30px/1.5 var(--mono); color: var(--red); opacity: 0; }
+      #nums { position: relative; height: 130px; margin-top: 14px; font: 110px var(--mono); }
+      #nums span { position: absolute; left: 0; top: 0; opacity: 0; }
+
+      /* close */
+      #name { position: absolute; left: 0; right: 0; top: 220px; text-align: center; font: 150px var(--mono); letter-spacing: -0.04em; }
+      #code { position: absolute; left: 420px; top: 470px; width: 1080px; padding: 28px 40px; background: var(--ink); color: #b8fff5; border-radius: 18px; font: 38px var(--mono); text-align: center; }
+      #facts { position: absolute; left: 0; right: 0; top: 640px; text-align: center; font-size: 40px; line-height: 1.5; color: var(--muted); }
+      #url { position: absolute; left: 0; right: 0; top: 800px; text-align: center; font: 44px var(--mono); color: var(--blue); }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="66" data-width="1920" data-height="1080">
+
+      <!-- act 1: today (0-11) -->
+      <div id="s1" class="clip" data-start="0" data-duration="11" data-track-index="0">
+        <div class="kicker">Today</div>
+        <div class="char sprite" id="spIntro" data-clip="intro" style="left:200px;top:170px;height:750px"></div>
+        <div class="card" id="mail">
+          <div class="hd">Private inbox<br>From <b>records@hospital-a.example</b><br>Subject <b>Your case log</b></div>
+          <div id="att">case_log.xlsx</div>
+          <table id="sheet">
+            <thead><tr><th>patient</th><th>date</th><th>cpt</th><th>assist</th></tr></thead>
+            <tbody>
+              <tr><td>M. Alvarez</td><td>2026-11-03</td><td>47562</td><td>no</td></tr>
+              <tr><td>J. Chen</td><td>2026-11-05</td><td>44970</td><td><span class="flip"><span id="edit"></span><span id="yes1">yes</span><span id="no1" style="opacity:0;color:var(--red)">no</span></span></td></tr>
+              <tr><td>S. Novak</td><td>2026-11-09</td><td>49505</td><td>no</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div id="leakTag">patient names</div>
+      </div>
+
+      <!-- acts 2 and 3: the ledger (11-50), hidden during the cut-ins -->
+      <div id="s2" class="clip" data-start="11" data-duration="39" data-track-index="0">
+        <div class="kicker">With sqlite-ledger</div>
+        <div class="card" id="codeA"><span id="typedA">SELECT ledger_track('case_logs');</span></div>
+        <svg id="tree" width="1920" height="1080" viewBox="0 0 1920 1080"></svg>
+        <div class="card" id="hospB">
+          <h3>Hospital B</h3>
+          <div class="row">ledger_size() <span id="bSize">8</span></div>
+          <div class="row">ledger_peaks()</div>
+          <div id="kept"></div>
+          <div id="call">ledger_verify_consistency</div>
+          <div id="verdict">
+            <span id="vStored" style="color:var(--teal-deep)">stored last week</span>
+            <span id="vOk" style="color:var(--teal-deep)">returns 1<br>append only</span>
+            <span id="vNew" style="color:var(--blue)">3 new entries<br>written Wed 23:41<br>dated November</span>
+            <span id="vBad" style="color:var(--red)">returns 0<br>history rewritten</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- act 3 cut-in: three short (24-29) -->
+      <div id="s3" class="clip" data-start="24" data-duration="5" data-track-index="0">
+        <div class="char sprite" id="spClip" data-clip="clipboard" style="left:230px;top:170px;height:750px"></div>
+        <div class="card" id="need">
+          <h3>Board certification, due Friday</h3>
+          <div class="count">247 <small>of 250 cases</small></div>
+          <p>3 cases short</p>
+        </div>
+      </div>
+
+      <!-- act 3 cut-in: the inserts (29-36) -->
+      <div id="s4" class="clip" data-start="29" data-duration="7" data-track-index="0">
+        <div class="char sprite" id="spType" data-clip="typing" style="left:110px;top:210px;height:710px"></div>
+        <div id="clock">Wednesday, 23:41</div>
+        <div class="card" id="term">
+          <span class="tline" id="t1"><span class="p">sqlite&gt; </span>INSERT INTO case_logs VALUES (<span class="d">'2026-11-18'</span>, 47562);</span>
+          <span class="tline" id="t2"><span class="p">sqlite&gt; </span>INSERT INTO case_logs VALUES (<span class="d">'2026-11-20'</span>, 44970);</span>
+          <span class="tline" id="t3"><span class="p">sqlite&gt; </span>INSERT INTO case_logs VALUES (<span class="d">'2026-11-24'</span>, 49505);</span>
+        </div>
+      </div>
+
+      <!-- caught (50-54) -->
+      <div id="s5" class="clip" data-start="50" data-duration="4" data-track-index="0">
+        <div class="char sprite" id="spCaught" data-clip="caught" style="left:200px;top:170px;height:750px"></div>
+        <div id="caughtText">
+          <h2>Caught.</h2>
+          <p>The cases say <code>November</code>.<br>The ledger says <code>Wednesday, 23:41</code>.</p>
+        </div>
+      </div>
+
+      <!-- find and undo (54-60) -->
+      <div id="s6" class="clip" data-start="54" data-duration="6" data-track-index="0">
+        <div class="kicker">Find it and undo it</div>
+        <div class="card plan" id="planA">
+          <div class="fn">ledger_check()</div>
+          <p>Names every entry that was changed.</p>
+          <div id="found">entries 6, 7, 8<br>do not match the log</div>
+        </div>
+        <div class="card plan" id="planB">
+          <div class="fn">ledger_rewind(247, 'backdated')</div>
+          <p>Undoes the backdated cases. The undo is logged too.</p>
+          <div id="nums"><span id="k250">250</span><span id="k249">249</span><span id="k248">248</span><span id="k247">247</span></div>
+        </div>
+      </div>
+
+      <!-- close (60-66) -->
+      <div id="s7" class="clip" data-start="60" data-duration="6" data-track-index="0">
+        <div id="name">sqlite-ledger</div>
+        <div id="code">SELECT ledger_track('case_logs');</div>
+        <div id="facts">A tamper-evident audit trail for SQLite<br>One file, no patient names, proofs in a few hashes</div>
+        <div id="url">github.com/LastByteLLC/sqlite-ledger</div>
+      </div>
+
+      <!-- captions -->
+      <div class="clip caption" id="c1" data-start="0" data-duration="5.5" data-track-index="1">Today a surgeon's case log travels as a spreadsheet by email.</div>
+      <div class="clip caption" id="c2" data-start="5.5" data-duration="5.5" data-track-index="1">Patient names leak, and anyone can edit a cell.</div>
+      <div class="clip caption" id="c3" data-start="11" data-duration="8" data-track-index="1">Hospital A logs every case in one SQLite file, without patient names.</div>
+      <div class="clip caption" id="c4" data-start="19" data-duration="5" data-track-index="1">Hospital B keeps the peaks, a few hashes.</div>
+      <div class="clip caption" id="c5" data-start="24" data-duration="5" data-track-index="1">Then Dr. Okafor comes up three cases short.</div>
+      <div class="clip caption" id="c6" data-start="29" data-duration="7" data-track-index="1">Wednesday night, three cases appear, dated November.</div>
+      <div class="clip caption" id="c7" data-start="36" data-duration="7" data-track-index="1">Every write lands at the end, with its real time.</div>
+      <div class="clip caption" id="c8" data-start="43" data-duration="7" data-track-index="1">Rewrite the file to hide it? The old peak no longer matches.</div>
+      <div class="clip caption" id="c9" data-start="54" data-duration="6" data-track-index="1">One call names the changed entries. Another rewinds them.</div>
+
+      <audio id="sound" src="assets/soundtrack.wav" data-start="0" data-duration="66" data-track-index="2" data-volume="0.3"></audio>
+      <audio id="n01" src="assets/voice/n01.mp3" data-start="0.4" data-duration="4.83" data-track-index="3" data-volume="1"></audio>
+      <audio id="n02" src="assets/voice/n02.mp3" data-start="5.8" data-duration="3.35" data-track-index="3" data-volume="1"></audio>
+      <audio id="n03" src="assets/voice/n03.mp3" data-start="11.4" data-duration="8.83" data-track-index="3" data-volume="1"></audio>
+      <audio id="n04" src="assets/voice/n04.mp3" data-start="20.6" data-duration="3.95" data-track-index="3" data-volume="1"></audio>
+      <audio id="n05" src="assets/voice/n05.mp3" data-start="24.9" data-duration="4.14" data-track-index="3" data-volume="1"></audio>
+      <audio id="n06" src="assets/voice/n06.mp3" data-start="29.5" data-duration="4.09" data-track-index="3" data-volume="1"></audio>
+      <audio id="n07" src="assets/voice/n07.mp3" data-start="36.4" data-duration="6.51" data-track-index="3" data-volume="1"></audio>
+      <audio id="n08" src="assets/voice/n08.mp3" data-start="43.4" data-duration="5.72" data-track-index="3" data-volume="1"></audio>
+      <audio id="n09" src="assets/voice/n09.mp3" data-start="50.4" data-duration="0.84" data-track-index="3" data-volume="1"></audio>
+      <audio id="n10" src="assets/voice/n10.mp3" data-start="54.5" data-duration="5.86" data-track-index="3" data-volume="1"></audio>
+      <audio id="n11" src="assets/voice/n11.mp3" data-start="60.8" data-duration="3.86" data-track-index="3" data-volume="1"></audio>
+    </div>
+
+    <script>
+      const DATA = /*DATA*/{"leaves":[{"date":"11-03","fake":false},{"date":"11-05","fake":false},{"date":"11-09","fake":false},{"date":"11-12","fake":false},{"date":"11-14","fake":false},{"date":"11-19","fake":false},{"date":"11-21","fake":false},{"date":"11-25","fake":false},{"date":"11-18","fake":true},{"date":"11-20","fake":true},{"date":"11-24","fake":true}],"oldPeaks":[14],"newPeaks":[14,17,18],"nodes":[{"idx":0,"h":0,"lo":0,"hi":1,"parent":2,"hash":"de0ccb5d560e5c0145f2e505f1e640b36986a8500858706adc07394f05890fe0","bad":null},{"idx":1,"h":0,"lo":1,"hi":2,"parent":2,"hash":"663e0e5e2cfe4c6822972a323ce2395ec8c53553fca9975beb04dea17a3ed70b","bad":null},{"idx":2,"h":1,"lo":0,"hi":2,"parent":6,"hash":"d4b04c93733779324fb1fefd7298a93b6626fba492336effc48b18ce03aa22c0","bad":null},{"idx":3,"h":0,"lo":2,"hi":3,"parent":5,"hash":"5d9634a43effa3d45b1352067338efab706eea4ccd5e69f30d56791a4ef4c65b","bad":null},{"idx":4,"h":0,"lo":3,"hi":4,"parent":5,"hash":"57821f39182b27255a2232003b20978e14de8490a9bc6178fdc8048861b58c24","bad":null},{"idx":5,"h":1,"lo":2,"hi":4,"parent":6,"hash":"bad6720a7c19041a1b3ab71aaf3f07b6a09ed0be4eca4e9419da2cc321c9f9aa","bad":null},{"idx":6,"h":2,"lo":0,"hi":4,"parent":14,"hash":"ba058f99baf57522b5354c0e145265ea3f22ead2199e452f90ccf5104b35cb2b","bad":null},{"idx":7,"h":0,"lo":4,"hi":5,"parent":9,"hash":"1655ae0ea39d09d97ecc567058cdf32b827fd3b1db675d8be3416b19471aed30","bad":null},{"idx":8,"h":0,"lo":5,"hi":6,"parent":9,"hash":"dbc5da09bff9594879941bf30673236614e5081ae458ac9c075f38301b9d6f36","bad":"e90ddc43902fdcef05faaf3d92b1287c969ce5e68f4af744f201ac0319742779"},{"idx":9,"h":1,"lo":4,"hi":6,"parent":13,"hash":"ed8a7b0c92d0f4cb8c62acd06e733986d1d1d2e1a5b9c4db3e7c87cae3d59e8b","bad":"067cdc7b7584f796ef0f47d052243762776357b37201859cd4ab11320c651aff"},{"idx":10,"h":0,"lo":6,"hi":7,"parent":12,"hash":"2af5662434dce9d7e2a8951b76b686f0b06f2538ba07f7d594305e9c723f6baa","bad":"3e3cc21b05f310f1b261d63a9cfb68cf37c5c3346b076ee4e829f81bfe97458e"},{"idx":11,"h":0,"lo":7,"hi":8,"parent":12,"hash":"1e78cb083e10430f7a2a84cd8527517c3b6861888f5b048b52b28ec9585000d6","bad":"b5489cac049ca5004198bde0c933c7c7f1a99e04b38af8981e190a155b5e58a0"},{"idx":12,"h":1,"lo":6,"hi":8,"parent":13,"hash":"658dff1d9f5314088ce8e6683b742b9bd874a99a7cd1692c455b2c055d8a4532","bad":"d09307b0d152725eedd6513f444786a2964436e3e8e11da9fa0a720e19d3920a"},{"idx":13,"h":2,"lo":4,"hi":8,"parent":14,"hash":"2ba32c959c3ae12b07ffcf4858f15675365c536265717747d0f9b147b78e389a","bad":"6aa360afc463d93db6439278fd6898251802753a31b7408ad82993c9edc040e6"},{"idx":14,"h":3,"lo":0,"hi":8,"parent":-1,"hash":"aabaae21b90a58bb23d9df0580fb7fe01fc1c14fa001178b37d5218dc43766fb","bad":"859bc165c076d748cde7a6b3ef02adfc17588b382860ad008f5ee15587aa4d2c"},{"idx":15,"h":0,"lo":8,"hi":9,"parent":17,"hash":"0f47180899b2e15687e0ecf24f76a0fb9d33d139e9dbb5ed6a8dd88dbcd15a9a","bad":"8e11d1ec91079b93fd0be092e4fc94cdfda183a48a5ab2e95b3d01e1a409e4ed"},{"idx":16,"h":0,"lo":9,"hi":10,"parent":17,"hash":"60925277626a0efae688e38a6dcc86f331f9c1ec88a99536bd70af1111e37385","bad":"a0968bdaf7f625605c6aba769b5fd79287a98df221be49febc06cdfadb0887fd"},{"idx":17,"h":1,"lo":8,"hi":10,"parent":-1,"hash":"7f8abcaee79008bccb36611bc07b21b99ed396ee45ff5539f25193af28dca994","bad":"547495f27f4ef0c6b3fbf702182d175e42aceca105658ede8ba0fcc1522a4b05"},{"idx":18,"h":0,"lo":10,"hi":11,"parent":-1,"hash":"7b744c0a7b67010dc397e98d80ba1546d9e28bbf67a394ed2209e70c40702435","bad":"81a5cc3b11b6981ef77aea41514040f43b5f21c7c11861d9a3073ff35a9ab3d6"}]}/*END*/;
+      const NS = 'http://www.w3.org/2000/svg';
+      const svg = document.getElementById('tree');
+      const CW = 118, X0 = 120, NW = 104, NH = 50, YLEAF = 720, DY = 112;
+      const cx = (n) => X0 + ((n.lo + n.hi) / 2 - 0.5) * CW;
+      const cy = (n) => YLEAF - n.h * DY;
+      const el = (tag, attrs, text) => {
+        const e = document.createElementNS(NS, tag);
+        for (const k in attrs) e.setAttribute(k, attrs[k]);
+        if (text != null) e.textContent = text;
+        return e;
+      };
+      const edgeLayer = svg.appendChild(el('g', {}));
+      const parts = DATA.nodes.map((n) => {
+        const x = cx(n), y = cy(n), fresh = n.lo >= 8;
+        const g = el('g', { class: 'node' + (fresh ? ' new' : ''), opacity: 0 });
+        const rect = g.appendChild(el('rect', { x: x - NW / 2, y, width: NW, height: NH, rx: 10 }));
+        const good = g.appendChild(el('text', { x, y: y + NH / 2 }, n.hash.slice(0, 6)));
+        const bad = n.bad ? g.appendChild(el('text', { x, y: y + NH / 2, opacity: 0, style: 'fill:#ffffff' }, n.bad.slice(0, 6))) : null;
+        svg.appendChild(g);
+        let line = null;
+        if (n.parent >= 0) {
+          const p = DATA.nodes[n.parent];
+          line = edgeLayer.appendChild(el('line', { class: 'edge', x1: cx(p), y1: cy(p) + NH, x2: x, y2: y, opacity: 0 }));
+        }
+        let label = null;
+        if (n.h === 0) {
+          label = svg.appendChild(el('text', { class: 'lbl', x, y: y + NH + 34, opacity: 0,
+            style: DATA.leaves[n.lo].fake ? 'fill:#0b6fb3' : '' }, DATA.leaves[n.lo].date));
+        }
+        return { n, g, rect, good, bad, line, label, fresh };
+      });
+      const old = parts.filter((p) => !p.fresh), fresh = parts.filter((p) => p.fresh);
+      const oldPeak = parts[DATA.oldPeaks[0]];
+      const tag = (id, x, y, text, style) => svg.appendChild(el('text', { class: 'lbl', id, x, y, opacity: 0, style }, text));
+      tag('lblPeak', cx(oldPeak.n) + NW / 2 + 14, cy(oldPeak.n) + NH / 2 + 8, 'peak', 'text-anchor:start;fill:#007a6e');
+      tag('lblNote', X0 - CW / 2 + 6, YLEAF + NH + 78, 'simplified: 8 entries stand in for 247', 'text-anchor:start');
+      tag('lblWhen', cx({ lo: 8, hi: 11 }), YLEAF + NH + 78, 'written Wed 23:41', 'fill:#0b6fb3');
+      tag('lblPeaks3', cx({ lo: 8, hi: 11 }), cy({ h: 1 }) - 20, '2 new peaks', 'fill:#0b6fb3');
+      document.getElementById('kept').textContent = oldPeak.n.hash.slice(0, 10) + '…';
+
+      // Character clips: sprite sheets stepped by the timeline, so every frame is seekable.
+      const CLIPS = {"intro": {"n": 24, "fps": 12, "fw": 328, "fh": 800, "cols": 8, "rows": 3}, "clipboard": {"n": 32, "fps": 12, "fw": 461, "fh": 800, "cols": 8, "rows": 4}, "typing": {"n": 36, "fps": 12, "fw": 553, "fh": 791, "cols": 8, "rows": 5}, "caught": {"n": 44, "fps": 24, "fw": 358, "fh": 800, "cols": 10, "rows": 5}};
+      const sprites = {};
+      document.querySelectorAll('.sprite').forEach((node) => {
+        const m = CLIPS[node.dataset.clip];
+        const k = parseFloat(node.style.height) / m.fh;
+        const w = m.fw * k, h = m.fh * k;
+        node.style.width = w + 'px';
+        node.style.backgroundImage = `url(assets/clip-${node.dataset.clip}.png)`;
+        node.style.backgroundSize = `${m.cols * w}px ${m.rows * h}px`;
+        const show = (f) => { node.style.backgroundPosition = `${-(f % m.cols) * w}px ${-Math.floor(f / m.cols) * h}px`; };
+        show(0);
+        sprites[node.id] = { m, show };
+      });
+
+      window.__timelines = window.__timelines || {};
+      const tl = gsap.timeline({ paused: true });
+      const play = (id, at, loops = 1) => {
+        const { m, show } = sprites[id], state = { f: 0 };
+        tl.to(state, { f: m.n - 1, duration: (m.n - 1) / m.fps, ease: `steps(${m.n - 1})`, repeat: loops - 1,
+          repeatDelay: 1 / m.fps, onUpdate: () => show(Math.round(state.f)) }, at);
+      };
+      play('spIntro', 0.6); play('spIntro', 4.2); play('spIntro', 7.6);
+      play('spClip', 24.2);
+      play('spType', 29.2, 3);
+      play('spCaught', 50.05);
+      const fade = (sel, at, d = 0.5) => tl.fromTo(sel, { opacity: 0, y: 24 }, { opacity: 1, y: 0, duration: d, ease: 'power3.out' }, at);
+      const out = (sel, at, d = 0.4) => tl.to(sel, { opacity: 0, duration: d, ease: 'power2.in' }, at);
+      const swap = (a, b, at) => { tl.to(a, { opacity: 0, duration: 0.2 }, at); tl.to(b, { opacity: 1, duration: 0.2 }, at); };
+
+      // act 1: today (0-11), on screen from frame 0
+      tl.fromTo('#att', { scale: 1 }, { scale: 1.08, duration: 0.3, yoyo: true, repeat: 1 }, 1.4);
+      tl.to('#sheet td:first-child, #sheet th:first-child', { backgroundColor: '#d9361a', color: '#ffffff', duration: 0.3 }, 3.5);
+      tl.to('#leakTag', { opacity: 1, duration: 0.3 }, 3.6);
+      out('#c1', 5.2);
+      fade('#c2', 5.6);
+      tl.to('#edit', { opacity: 1, duration: 0.25 }, 7.0);
+      swap('#yes1', '#no1', 8.0);
+      tl.fromTo('#edit', { scale: 1 }, { scale: 1.15, duration: 0.18, yoyo: true, repeat: 1 }, 8.0);
+      out('#s1', 10.6); out('#c2', 10.6);
+
+      // act 2: the ledger (11-24)
+      fade('#s2 .kicker', 11.1); fade('#codeA', 11.2); fade('#c3', 11.4);
+      tl.fromTo('#typedA', { width: '0ch' }, { width: '34ch', duration: 2.2, ease: 'steps(33)' }, 11.6);
+      const oldLeaves = old.filter((p) => p.n.h === 0);
+      oldLeaves.forEach((p, i) => {
+        tl.fromTo(p.g, { opacity: 0, y: -30 }, { opacity: 1, y: 0, duration: 0.3, ease: 'back.out(2)' }, 14.2 + i * 0.28);
+        tl.to(p.label, { opacity: 1, duration: 0.3 }, 14.3 + i * 0.28);
+      });
+      tl.to('#lblNote', { opacity: 1, duration: 0.4 }, 16.6);
+      [1, 2, 3].forEach((h, k) => {
+        const row = old.filter((p) => p.n.h === h), at = 16.8 + k * 0.7;
+        tl.to(old.filter((p) => p.n.h === h - 1).map((p) => p.line), { opacity: 1, duration: 0.4 }, at);
+        tl.fromTo(row.map((p) => p.g), { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.4, stagger: 0.08 }, at + 0.2);
+      });
+      tl.to('#lblPeak', { opacity: 1, duration: 0.3 }, 18.8);
+      tl.fromTo(oldPeak.g, { scale: 1, transformOrigin: '50% 50%' }, { scale: 1.2, duration: 0.25, yoyo: true, repeat: 1 }, 18.8);
+      out('#c3', 18.6); fade('#c4', 19.1);
+      tl.fromTo('#hospB', { opacity: 0, x: 50 }, { opacity: 1, x: 0, duration: 0.6, ease: 'power3.out' }, 19.6);
+      tl.fromTo('#kept', { opacity: 0, scale: 0.6 }, { opacity: 1, scale: 1, duration: 0.5, ease: 'back.out(2)' }, 21.0);
+      tl.to('#vStored', { opacity: 1, duration: 0.3 }, 21.6);
+      out('#s2', 23.6); out('#c4', 23.6);
+      tl.set('#codeA', { display: 'none' }, 24);
+
+      // act 3: three short (24-29)
+      tl.fromTo('#s3 .char', { opacity: 0 }, { opacity: 1, duration: 0.3 }, 24.05); fade('#need', 24.2); fade('#c5', 24.3);
+      tl.fromTo('#need p', { opacity: 0 }, { opacity: 1, duration: 0.3 }, 25.6);
+      out('#s3', 28.6); out('#c5', 28.6);
+
+      // act 3: the inserts (29-36)
+      tl.fromTo('#s4 .char', { opacity: 0 }, { opacity: 1, duration: 0.3 }, 29.05); fade('#clock', 29.2); fade('#term', 29.2); fade('#c6', 29.4);
+      tl.fromTo('#t1', { width: '0ch' }, { width: '60ch', duration: 2.4, ease: 'steps(30)' }, 30.2);
+      tl.fromTo('#t2', { opacity: 0 }, { opacity: 1, duration: 0.15 }, 32.8);
+      tl.fromTo('#t3', { opacity: 0 }, { opacity: 1, duration: 0.15 }, 33.4);
+      out('#s4', 35.6); out('#c6', 35.6);
+
+      // act 3: appended, with real time (36-43)
+      tl.to('#s2', { opacity: 1, duration: 0.4 }, 36.0);
+      fade('#c7', 36.3);
+      const newLeaves = fresh.filter((p) => p.n.h === 0);
+      newLeaves.forEach((p, i) => {
+        tl.fromTo(p.g, { opacity: 0, y: -40 }, { opacity: 1, y: 0, duration: 0.35, ease: 'back.out(2)' }, 37.0 + i * 0.4);
+        tl.to(p.label, { opacity: 1, duration: 0.3 }, 37.1 + i * 0.4);
+      });
+      tl.to('#lblNote', { opacity: 0, duration: 0.2 }, 36.9);
+      tl.to('#lblWhen', { opacity: 1, duration: 0.4 }, 38.3);
+      fresh.filter((p) => p.n.h > 0).forEach((p) => tl.fromTo(p.g, { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.4 }, 38.7));
+      tl.to(fresh.map((p) => p.line).filter(Boolean), { opacity: 1, duration: 0.4 }, 38.7);
+      tl.to('#lblPeaks3', { opacity: 1, duration: 0.3 }, 39.1);
+      tl.to('#call', { opacity: 1, duration: 0.3 }, 39.6);
+      swap('#vStored', '#vOk', 40.0);
+      swap('#vOk', '#vNew', 41.4);
+      tl.to('#hospB', { borderColor: '#0b6fb3', duration: 0.3 }, 41.4);
+      out('#c7', 42.6);
+
+      // act 3: the rewrite (43-50)
+      fade('#c8', 43.3);
+      tl.to(newLeaves.map((p) => p.label).concat(['#lblWhen', '#lblPeaks3']), { opacity: 0, duration: 0.3 }, 44.2);
+      const changed = parts.filter((p) => p.bad && p !== oldPeak).sort((a, b) => a.n.h - b.n.h || a.n.lo - b.n.lo);
+      changed.forEach((p, i) => {
+        const at = 44.6 + i * 0.26;
+        tl.to(p.rect, { fill: '#d9361a', duration: 0.25 }, at);
+        tl.to(p.good, { opacity: 0, duration: 0.12 }, at);
+        tl.to(p.bad, { opacity: 1, duration: 0.12 }, at + 0.1);
+      });
+      tl.to(oldPeak.rect, { fill: '#d9361a', duration: 0.25 }, 47.6);
+      tl.to(oldPeak.good, { opacity: 0, duration: 0.12 }, 47.6);
+      tl.to(oldPeak.bad, { opacity: 1, duration: 0.12 }, 47.7);
+      tl.fromTo(oldPeak.g, { scale: 1, transformOrigin: '50% 50%' }, { scale: 1.25, duration: 0.25, yoyo: true, repeat: 1 }, 47.6);
+      swap('#vNew', '#vBad', 48.2);
+      tl.to('#hospB', { borderColor: '#d9361a', duration: 0.3 }, 48.2);
+      tl.fromTo('#hospB', { scale: 1 }, { scale: 1.05, duration: 0.17, yoyo: true, repeat: 5, ease: 'power2.out' }, 48.2);
+      out('#s2', 49.6); out('#c8', 49.6);
+
+      // caught (50-54)
+      tl.fromTo('#s5 .char', { opacity: 0 }, { opacity: 1, duration: 0.15 }, 50.0);
+      tl.fromTo('#caughtText h2', { opacity: 0, scale: 1.4, transformOrigin: '0% 50%' }, { opacity: 1, scale: 1, duration: 0.3, ease: 'power4.out' }, 50.1);
+      fade('#caughtText p', 50.7);
+      out('#s5', 53.6);
+
+      // find and undo (54-60)
+      fade('#s6 .kicker', 54.1); fade('#planA', 54.2); fade('#planB', 54.5); fade('#c9', 54.4);
+      tl.to('#found', { opacity: 1, duration: 0.4 }, 55.6);
+      tl.set('#k250', { opacity: 1 }, 54.5);
+      ['#k250', '#k249', '#k248', '#k247'].forEach((id, i, a) => { if (i) swap(a[i - 1], id, 56.4 + i * 0.6); });
+      tl.to('#k247', { color: '#007a6e', duration: 0.3 }, 58.4);
+      out('#s6', 59.6); out('#c9', 59.6);
+
+      // close (60-66)
+      fade('#name', 60.1, 0.7); fade('#code', 60.7, 0.6); fade('#facts', 61.3, 0.6); fade('#url', 61.9, 0.6);
+
+      window.__timelines['main'] = tl;
+      tl.seek(0);
+    </script>
+  </body>
+</html>

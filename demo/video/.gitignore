@@ -1,0 +1,6 @@
+# HyperFrames working files (snapshots, caches) and dependencies
+.hyperframes/
+node_modules/
+# superseded renders; the current video is renders/sqlite-ledger-story-v4.mp4
+renders/*
+!renders/sqlite-ledger-story-v4.mp4
