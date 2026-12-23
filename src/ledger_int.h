@@ -12,7 +12,7 @@
 
 #define LEDGER_FORMAT_VERSION 1
 
-/* Entry types (FORMAT.md §2). */
+/* Entry types (fileformat.md §3). */
 enum {
     LEDGER_INIT = 0,
     LEDGER_INSERT = 1,
@@ -53,7 +53,7 @@ ledger *store_open(sqlite3 *db);
  * (DESIGN.md, "Configuration"). Fails if the ledger already exists. */
 int ledger_init_db(ledger *L, const char *json, char **err);
 
-/* Appends one encoded entry (FORMAT.md §2), first appending a TXN header if the
+/* Appends one encoded entry (fileformat.md §3), first appending a TXN header if the
  * current transaction has none. Call inside a write transaction. Returns SQLITE_OK,
  * or an error code with a message in *err (free with sqlite3_free). */
 int ledger_append(ledger *L, const uint8_t *entry, size_t len, sqlite3_int64 *seq, char **err);
@@ -67,7 +67,7 @@ int ledger_config(ledger *L, char **err);
 int ledger_write(ledger *L, const char *sql, int nargs, const sqlite3_int64 *ints,
                  const void *const *blobs, const size_t *lens);
 
-/* The INIT entry for these options (FORMAT.md §2). Returns its size. */
+/* The INIT entry for these options (fileformat.md §3). Returns its size. */
 size_t ledger_init_entry(int erasable, int row_index, uint8_t *buf, size_t cap);
 
 /* A table as the tracking triggers see it. */
@@ -146,7 +146,7 @@ int checkpoint_open(ledger *L, const char *path, sqlite3 **snapshot, sqlite3_int
 
 int entry_json_register(sqlite3 *db);
 
-/* JSON (src/entry_json.c, FORMAT.md "JSON inspection"): a string; an SQLite value; and the
+/* JSON (src/entry_json.c, fileformat.md §4): a string; an SQLite value; and the
  * decoded item at pos with its elements, returning the index after it (the item at index
  * commitment, if any, is a row payload commitment). Items must come from codec_items. */
 void ledger_json_text(sqlite3_str *s, const uint8_t *p, size_t n);
@@ -185,7 +185,7 @@ int schema_save_version(ledger *L);
  * (for example, the ledger has not been initialized). */
 int ledger_leaves(ledger *L, sqlite3_int64 *leaves, char **err);
 
-/* Leaf value of entry seq (FORMAT.md §1). */
+/* Leaf value of entry seq (fileformat.md §2). */
 void ledger_leaf_value(uint64_t seq, const void *entry, size_t len, uint8_t out[32]);
 
 /* Reads tree nodes: leaf values are recomputed from _ledger, interior nodes come from
@@ -197,7 +197,7 @@ typedef struct {
 int ledger_read_node(void *reader, uint64_t idx, uint8_t out[32]);
 void ledger_reader_close(ledger_reader *r);
 
-/* The accumulator at leaves (FORMAT.md §1) in acc (room for MMR_MAX hashes). Returns the
+/* The accumulator at leaves (fileformat.md §2) in acc (room for MMR_MAX hashes). Returns the
  * number of peaks, or -1 if a node is missing or malformed. */
 int ledger_accumulator(ledger *L, sqlite3_int64 leaves, uint8_t *acc);
 

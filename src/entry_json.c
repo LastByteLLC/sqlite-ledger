@@ -1,5 +1,5 @@
 /* JSON for entries and values: ledger_entry_json, and the renderer ledger_changes and
- * ledger_history share (FORMAT.md, "JSON inspection"). */
+ * ledger_history share (fileformat.md §4). */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>

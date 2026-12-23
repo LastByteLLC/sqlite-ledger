@@ -11,13 +11,10 @@ When an issue is settled, move its outcome into DESIGN.md and delete the row her
 
 | # | Issue | Status | Options |
 |---|-------|--------|---------|
-| R1 | Any `SCHEMA`, `TRACK` or `UNTRACK` in the range blocks a rewind, even `CREATE INDEX` or a change to an untracked table | decide | Block only entries that change a tracked table's columns, or track/untrack one |
-| R2 | The application's triggers fire on the undo writes. An `AFTER DELETE` audit trigger adds rows the target state didn't have (logged, so `ledger_check()` passes). A trigger that writes to a table a later undo touches makes the rewind fail (nothing is written) | decide | Refuse when tracked tables have other triggers; or turn triggers off (`SQLITE_DBCONFIG_ENABLE_TRIGGER`) and log directly, but FK actions still need logging |
 | R3 | `ON DELETE/UPDATE CASCADE` and `SET NULL` fire on undo writes. The usual cases work (a cascade delete is undone, tested); odd cases fail closed | documented | — |
 | R4 | Rowid tables whose key isn't `INTEGER PRIMARY KEY`: a re-inserted row gets a new rowid (rowids aren't logged) | documented | Log the rowid; or recommend `WITHOUT ROWID` |
 | R5 | `AUTOINCREMENT` counters (`sqlite_sequence`) aren't rewound | documented | Usually wanted |
 | R6 | Inside the caller's transaction, `defer_foreign_keys` stays on until its `COMMIT` (turning it off would forget pending violations) | documented | — |
-| R7 | The target can be any entry, including the middle of a transaction | decide | Restrict to `TXN` boundaries |
 | R8 | One prepared statement per undone change; the table is described again whenever consecutive entries switch table | ponytail | Cache statements per table if step 14 shows it matters |
 | R9 | Undo writes are ordinary changes; only the `REWIND` entry after them says why | documented | By design, like `git revert` |
 
@@ -27,11 +24,9 @@ When an issue is settled, move its outcome into DESIGN.md and delete the row her
 |---|-------|--------|---------|
 | Q1 | `tbl` is the table's *current* name (a dropped table: its last name), not the name when the change was logged. `ledger_history` takes the current name | documented | Add a column with the name at the time (needs the rename history) |
 | Q2 | Column names come from `_ledger_columns`, which is written alongside the triggers but isn't in the log. Editing it mislabels `old`/`new`; `ledger_check()` doesn't verify it yet | todo | Check it against the table replay in `ledger_check()` |
-| Q3 | `ledger_history` matches the key by value *and type*: `ledger_history('t', '1')` doesn't find integer key 1. No column affinity is applied | decide | Apply the key columns' affinity to the argument |
 | Q4 | Composite keys are given as a JSON array, which can't hold a BLOB. A one-column BLOB key works | documented | Accept a CBOR key BLOB too |
 | Q5 | Without the row index, `ledger_history` decodes the whole log. Legacy UPDATE entries without a committed new key cannot be found under that key after erasure. | ponytail | The row index supplies the second key for older indexed entries. |
-| Q6 | `ledger_history(name, …)` covers every table ever tracked under that name: after untrack/track, and also an unrelated table that reused the name after a drop | decide | Restrict to the newest `tbl`, or add a `tbl` id argument |
-| Q7 | For entries other than row changes, `new` is the entry's fields as a JSON array (shape per type, see FORMAT.md), not an object | decide | Named objects per type |
+| Q7 | For entries other than row changes, `new` is the entry's fields as a JSON array (shape per type, see ../fileformat.md), not an object | decide | Named objects per type |
 | Q8 | Per row: a lookup for the column version, and for `ledger_history` with the row index, a backwards search for the `TXN` | ponytail | Cache version ranges; index TXN positions |
 | Q9 | Only the `since_seq` argument limits the scan; `WHERE seq > x` still reads from `since_seq` | ponytail | Push `seq` constraints into `xBestIndex` |
 | Q10 | `key`, `old`, `new` are plain text: inside `json_object(...)` they become strings. Use `json(new)` | documented | Set the JSON subtype |

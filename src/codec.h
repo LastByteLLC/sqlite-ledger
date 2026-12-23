@@ -1,5 +1,5 @@
 /*
- * Entry codec: deterministic CBOR (RFC 8949 §4.2.1) for ledger entries (FORMAT.md §2).
+ * Entry codec: deterministic CBOR (RFC 8949 §4.2.1) for ledger entries (fileformat.md §3).
  * No SQLite: values arrive as codec_value, so the codec is tested on its own.
  *
  * Encoders write to buf (cap bytes) and return the encoded length. If the result is
@@ -76,7 +76,7 @@ size_t codec_schema(const char *stmt, const codec_schema_item *items, size_t n, 
                     size_t cap);
 
 /* REWIND [7, target_seq, size_before, peaks_before, reason / null]: peaks_before is the
- * accumulator at size_before (FORMAT.md §1), as one byte string. */
+ * accumulator at size_before (fileformat.md §2), as one byte string. */
 size_t codec_rewind(int64_t target_seq, int64_t size, const uint8_t *peaks, size_t npeaks,
                     const char *reason, uint8_t *buf, size_t cap);
 

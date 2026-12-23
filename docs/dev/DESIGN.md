@@ -1,7 +1,8 @@
 # sqlite-ledger design and implementation plan
 
-Status: agreed design, not yet implemented. The README covers what the extension does and how to
-use it; this file covers the decisions behind it, the order of the work, and what is still open.
+Status: steps 0–9, 12 and 13 are built; 10, 11 and 14 are not (see Build order). The user
+documentation is [../ledger.md](../ledger.md) and [../fileformat.md](../fileformat.md); this file
+covers the decisions behind it, the order of the work, and what is still open.
 
 ## Decisions
 
@@ -16,7 +17,7 @@ use it; this file covers the decisions behind it, the order of the work, and wha
 | Schema changes | Logged: through `ledger_exec()`, with automatic detection as a fallback |
 | Rewind | Inverse replay over the whole database, written as new logged changes plus a `REWIND` entry |
 | Erasure | Optional, for the whole ledger (`erasable` config). Row data is committed by salted hash, values live in a deletable vault |
-| Querying | Change feed, row history, diff, as-of, SQLite changeset export |
+| Querying | Change feed and row history (built); diff, as-of, SQLite changeset export (planned) |
 | Checkpoints / snapshots | Verified compact database copies for non-erasable ledgers |
 | Actor / "who" | Not in scope |
 
@@ -182,7 +183,7 @@ CHECKPOINT [10, size, peaks, file_sha256]
   can add fields.
 
 Leaf and node hashes follow the draft exactly (MMR_SHA256, empty `ts-leaf-data`, entry digest
-= `SHA-256(entry_cbor)`); see [FORMAT.md](FORMAT.md).
+= `SHA-256(entry_cbor)`); see [fileformat.md](../fileformat.md).
 
 ### Erasable mode
 
@@ -224,7 +225,7 @@ guards fail with `no such function`, which also blocks the write.
 
 ## Integrity check: `ledger_check()`
 
-A table-valued function that returns one row per problem; an empty result means intact.
+Returns every problem found; none means intact (a JSON array, see *As built*).
 
 1. **Tree:** recompute every leaf and interior node, then compare the peaks. O(n).
 2. **Table contents:** replay the ledger into temporary tables and compare them with the real
@@ -283,7 +284,9 @@ The rewind is a compensating transaction, like `git revert`. History is never de
 3. Append `REWIND [target_seq, size_before, peaks_before, reason]`.
 4. Release. Any error rolls back the whole rewind, leaving no partial rewind and no log entry.
 
-It refuses to rewind across a `SCHEMA`, `TRACK` or `UNTRACK` entry, or over an erased change.
+It refuses to rewind across a `TRACK` or `UNTRACK` entry, a `SCHEMA` entry that alters or drops a
+tracked table (other DDL is allowed; decision R1), or an erased change. The target must be the
+end of a transaction (R7), and tables with other triggers are refused (R2).
 Rewinding a rewind works, because it is just more entries. Cost is O(changes since `seq`).
 
 **As built** (step 8, `src/check.c`, tests in `test/sql/rewind.sql`, `rewind_erasable.sql`):
@@ -307,7 +310,15 @@ Rewinding a rewind works, because it is just more entries. Cost is O(changes sin
   accumulator at `size_before`. It does not check that the entries in between are the exact
   inverse; replaying the tables already checks the values.
 
-Open issues and edge cases: R1–R9 in [ISSUES.md](ISSUES.md).
+Settled (were ISSUES R1, R2, R7):
+- R1: only a `SCHEMA` entry that alters or drops a table that is or was tracked blocks a rewind
+  (`CREATE INDEX`, untracked tables and renames don't). `TRACK`/`UNTRACK` still block.
+- R2: a table to be rewound that has other triggers (main or temp) is refused: they would run
+  on the undo writes. Drop the trigger, rewind, and make it again.
+- R7: the target must be the last entry of a transaction (the last entry, or one followed by a
+  `TXN`): only states that existed can be restored.
+
+Open issues and edge cases: the remaining R rows in [ISSUES.md](ISSUES.md).
 
 ## Checkpoints
 
@@ -327,7 +338,7 @@ still records every compensating row change.
 ## Query functions
 
 Use `ledger_entry_json(entry)` to inspect canonical entry bytes as a JSON array. This
-function reads the entry bytes alone. See [FORMAT.md](FORMAT.md) for the binary and
+function reads the entry bytes alone. See [fileformat.md](../fileformat.md) for the binary and
 non-finite value representations.
 
 | Function | Returns | How |
@@ -355,7 +366,7 @@ SELECT * FROM ledger_history('w', '[1, "x"]');  -- composite key: a JSON array, 
 - `key` is a JSON array. Row changes: `old`/`new` are objects keyed by column name (an
   UPDATE's hold the changed columns only). Other entries: `new` is a JSON array of the entry's
   fields after the type.
-- JSON values are written as `ledger_entry_json` writes them (FORMAT.md, "JSON inspection"):
+- JSON values are written as `ledger_entry_json` writes them (fileformat.md, "JSON Inspection"):
   BLOBs and non-UTF-8 text `{"$b": "<base64>"}` (decision R), infinities
   `{"$real": "Infinity"}`, reals with a decimal point and the fewest exact digits. Row data that was erased
   (with a matching ERASE entry) is `{"$erased": true}`. An unexplained missing or mismatched vault payload is an error.
@@ -365,7 +376,9 @@ SELECT * FROM ledger_history('w', '[1, "x"]');  -- composite key: a JSON array, 
   Rows logged by `ledger_track`'s snapshot come just before the first version and use it.
 - `ledger_history` finds a row before and after a primary-key change. With the row index it
   reads only that row's entries; without, it decodes the whole log.
-- Open issues: Q1–Q11 in [ISSUES.md](ISSUES.md).
+- Settled: Q3 (a text key matches an integer key with the same value, and the reverse) and Q6 (a
+  name stays with its table: `ledger_track` refuses a name an earlier tracked table had).
+- Open issues: the remaining Q rows in [ISSUES.md](ISSUES.md).
 
 ## Build order
 
@@ -374,8 +387,8 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 | # | Step | Depends on | Notes |
 |---|------|-----------|-------|
 | 0a | ~~Settle the format decisions~~ (accepted) | — | |
-| 0b | ~~Read the draft~~ (-01); `docs/FORMAT.md`: tree section done, entry section to do | 0a | The format is fixed from here. ~~DDL from a SQL function~~ and ~~CBOR library~~ done |
-| 0c | ~~CI: ASan/UBSan, fuzz job, wasm tests~~; first real CI run still to do | — | |
+| 0b | ~~Read the draft~~ (-01); `docs/fileformat.md` (was FORMAT.md): done | 0a | The format is fixed from here. ~~DDL from a SQL function~~ and ~~CBOR library~~ done |
+| 0c | ~~CI: ASan/UBSan, fuzz job, wasm tests~~ | — | Running on every push |
 | 1 | MMR core `src/mmr.c` (no SQLite): append, peaks, proofs, verification | 0b | Done: WG known answers; every proof to 2⁸ leaves, pairs to 2⁷, sizes near 2¹⁰ |
 | 2 | Entry codec `src/codec.c`: all types, commitment form, canonical decode, JSON decoder | 0b | Canonical encoder and item decoder in `codec.c`; SQL JSON renderer in `entry_json.c` |
 | 3 | Storage and `ledger_append`: `ledger_init`, tables, guard triggers, vault, `TXN` headers, hooks | 1, 2 | Done (`src/store.c`); test build adds `ledger_test_append` |
@@ -383,8 +396,8 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 | 5 | Schema logging: `ledger_exec`, authorizer, fallback detection | 4 | Done (`src/schema.c`, `test/sql/schema.sql`) |
 | 6 | Proofs: `ledger_size`, `ledger_peaks`, `ledger_prove`, `ledger_consistency`, `ledger_verify_*` | 1, 3 | Done (`src/proof.c`) |
 | 7 | `ledger_check()` | 4–6 | Done (`src/check.c`); tamper tests in `test/sql/check_tamper.sql`, `check_erasable.sql` |
-| 8 | `ledger_rewind()` | 5, 7 | Done (`src/check.c`); open issues R1–R9 in ISSUES.md |
-| 9 | `ledger_changes`, `ledger_history` | 4 | Done (`src/query.c`); open issues Q1–Q11 in ISSUES.md |
+| 8 | `ledger_rewind()` | 5, 7 | Done (`src/check.c`); R1, R2, R7 settled; the rest in ISSUES.md |
+| 9 | `ledger_changes`, `ledger_history` | 4 | Done (`src/query.c`); Q3, Q6 settled; the rest in ISSUES.md |
 | 10 | `ledger_diff`, `ledger_as_of` | 9 | |
 | 11 | `ledger_changeset` | 10 | Checked against SQLite's session extension in a test-only build |
 | 12 | `ledger_erase` | 7, 8 | Implemented with vault checks and rewind refusal |
@@ -404,7 +417,7 @@ Each step ships with its tests and must pass CI (native and wasm) before the nex
 | V | Default when `ledger_init` isn't called | `{}` (not erasable) |
 | W | Primary keys in plain text in erasable mode | Yes; document surrogate keys |
 
-Also accepted: leaf hashes follow draft -01 exactly (FORMAT.md §1).
+Also accepted: leaf hashes follow draft -01 exactly (fileformat.md, The Tree).
 
 **Don't change the format (proposed; open until the step that needs them):**
 

@@ -1,0 +1,24 @@
+/* Local additions to sqlite.org's stylesheet (docs/vendor/sqlite.css, loaded first). */
+
+/* The text wordmark sits where sqlite.org puts its 200x101 logo image. */
+.wordmark {
+  float: left;
+  margin: 1px;
+  height: 101px;
+  line-height: 101px;
+  font-size: 32px;
+  font-weight: bold;
+  color: #044a64 !important;
+  text-decoration: none;
+  white-space: nowrap;
+}
+@media screen and (max-width: 600px){
+  .wordmark { height: 60px; line-height: 60px; font-size: 24px; }
+}
+
+/* Long lines in code and wide tables scroll rather than widen the page. */
+pre { overflow-x: auto; }
+.fancy table { display: block; overflow-x: auto; }
+
+/* Categories on docs.html. */
+details.cat > summary { cursor: pointer; color: #044a64; }

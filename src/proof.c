@@ -1,6 +1,6 @@
 /*
  * Proof functions. Sizes count entries (leaves); proofs, peaks and accumulators are
- * BLOBs of 32-byte hashes end to end (FORMAT.md §1, "Proofs as SQL values").
+ * BLOBs of 32-byte hashes end to end (fileformat.md §2, "Proofs as SQL values").
  *
  *   ledger_prove(seq [, size])                -> inclusion proof of entry seq
  *   ledger_consistency(old [, new])           -> consistency proof from old to new

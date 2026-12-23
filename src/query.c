@@ -11,7 +11,7 @@
  *   update        old and new {"col": v, ...} (changed columns only)
  *   delete        old {"col": v, ...}, new NULL
  *   other entries old NULL, new [field, ...] (the entry's fields after its type)
- * Values as ledger_entry_json writes them (FORMAT.md, "JSON inspection"); erased row data as
+ * Values as ledger_entry_json writes them (fileformat.md §4); erased row data as
  * {"$erased": true}. Column names are those the table had when the change was logged
  * (_ledger_columns).
  */

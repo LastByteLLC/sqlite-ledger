@@ -1,5 +1,5 @@
 // SHA-256 and the ledger's MMR (draft-ietf-scitt-receipts-mmr-profile, MMR_SHA256;
-// see docs/FORMAT.md). The extension does the real work in SQL; the page uses this
+// see docs/fileformat.md). The extension does the real work in SQL; the page uses this
 // only to lay out and colour the tree, and to rebuild it as the "careful attacker".
 //
 // Nodes are numbered 0, 1, 2, ... in postorder; pos = index + 1, as 8 bytes big-endian.

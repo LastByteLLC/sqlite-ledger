@@ -1,5 +1,5 @@
 /*
- * Entry codec; see codec.h and FORMAT.md §2.
+ * Entry codec; see codec.h and fileformat.md §3.
  */
 #include "codec.h"
 

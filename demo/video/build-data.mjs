@@ -1,5 +1,5 @@
 // Computes the Merkle Mountain Range hashes shown in the video and injects them into index.html.
-// Hashing follows docs/FORMAT.md on main (MMR_SHA256):
+// Hashing follows docs/fileformat.md on main (MMR_SHA256):
 //   leaf = H(0x00 || be64(pos) || H("") || H(entry)),  node = H(be64(pos) || left || right)
 // The entries here are demo JSON bytes, not the extension's CBOR, so the hashes are
 // illustrative of the structure, not byte-identical to a real ledger.

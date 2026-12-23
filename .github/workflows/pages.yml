@@ -1,12 +1,16 @@
-name: Demo
+name: Pages
 
-# Builds the browser demo (sql.js with the extension compiled in) and publishes it to
-# GitHub Pages. One-time setup: Settings > Pages > Source: GitHub Actions.
+# Builds the documentation (docs/*.md -> /) and publishes it to GitHub Pages. The download page,
+# the home page's "Latest Release" and the hashes in the release history come from the
+# repository's GitHub releases, fetched here into build/releases/.
+# One-time setup: Settings > Pages > Source: GitHub Actions.
 
 on:
   push:
     branches: [main]
-  workflow_dispatch:
+  release:
+    types: [published]
+  workflow_dispatch: # release.yml starts this after publishing a release
 
 permissions:
   contents: read
@@ -15,24 +19,25 @@ concurrency:
   group: pages
   cancel-in-progress: true
 
-env:
-  EMSDK_VERSION: "7.0.5"
-
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: mymindstorm/setup-emsdk@v16
         with:
-          version: ${{ env.EMSDK_VERSION }}
-      - run: sh demo/build.sh
-      - run: node demo/merkle.test.mjs && node demo/backend.test.mjs
-      - name: Assemble site
+          fetch-depth: 0 # full history: each page's "last updated" time
+      - name: Fetch release data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
-          mkdir -p _site/vendor
-          cp demo/index.html demo/app.js demo/backend.js demo/merkle.js demo/svg.js demo/tour.js demo/sample_case_logs.csv _site/
-          cp demo/vendor/sql-wasm.js demo/vendor/sql-wasm.wasm demo/vendor/LICENSE _site/vendor/
+          mkdir -p build/releases
+          # ponytail: newest 100 releases only; paginate if there are ever more
+          gh api "repos/$REPO/releases?per_page=100" > build/releases/releases.json
+          for t in $(jq -r '.[] | select(.assets | any(.name == "SHA3-256SUMS")) | .tag_name' build/releases/releases.json); do
+            gh release download "$t" -R "$REPO" -p SHA3-256SUMS -O "build/releases/$t.SHA3-256SUMS"
+          done
+      - run: node docs/build.mjs _site
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
