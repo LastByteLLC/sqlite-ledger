@@ -1,0 +1,2 @@
+# Left out of the release source bundle (git archive): the unpublished browser demo and its media.
+demo export-ignore

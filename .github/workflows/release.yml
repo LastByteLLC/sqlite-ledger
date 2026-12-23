@@ -107,8 +107,8 @@ jobs:
         run: |
           node -e 'const c = require("crypto"), fs = require("fs");
             for (const f of fs.readdirSync(".").sort())
-              console.log(c.createHash("sha3-256").update(fs.readFileSync(f)).digest("hex") + "  " + f);' > SHA3-256SUMS
-          cat SHA3-256SUMS
+              console.log(c.createHash("sha3-256").update(fs.readFileSync(f)).digest("hex") + "  " + f);' > ../SHA3-256SUMS
+          mv ../SHA3-256SUMS . && cat SHA3-256SUMS
       - name: Release notes from docs/changes.md
         # Links between pages point at the published site in the notes.
         run: |
